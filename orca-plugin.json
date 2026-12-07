@@ -1,0 +1,66 @@
+{
+  "manifestVersion": 2,
+  "id": "ttft-tps",
+  "name": "TTFT / TPS",
+  "version": "0.1.0",
+  "description": "Shows Claude Code's latest request latency and output speed in Orca's status bar. 在 Orca 状态栏显示 Claude Code 最近一次请求的首字延迟与输出速度。",
+  "author": {
+    "name": "林垂铨",
+    "url": "https://www.lincq.cn"
+  },
+  "license": "MIT",
+  "homepage": "https://www.lincq.cn",
+  "repository": "https://github.com/lincq-cn/orca-ttft-tps",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "TTFT / TPS cover: a gauge and the status bar reading TTFT 2.0s · 245 tps. 仪表盘与状态栏读数示意图。"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-statusbar.png",
+      "alt": "The Orca status bar item with TTFT and tps values circled and explained. 圈出并解释状态栏中的 TTFT 与 tps 读数。",
+      "caption": "TTFT and output speed for the Claude Code session you are watching. 当前 Claude Code 会话的首字延迟与输出速度。",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-flow.png",
+      "alt": "Diagram of Claude Code transcript entries feeding the TTFT and tps formula. 从 Claude Code 会话记录推导 TTFT 与 tps 的流程图。",
+      "caption": "Reads the local transcript incrementally; no proxy or gateway. 增量读取本地会话记录，不依赖代理或网关。",
+      "theme": "dark"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "ttft-tps",
+        "text": "TTFT —",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Claude Code's latest request: time to first token and output speed. Claude Code 最近一次请求的首字延迟与输出速度。"
+      }
+    ]
+  }
+}
