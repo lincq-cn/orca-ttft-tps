@@ -4,68 +4,95 @@
 
 ![TTFT / TPS](assets/cover.png)
 
-在 Orca 状态栏显示 Claude Code 最近一次请求的**首字延迟（TTFT）**与**输出速度（tokens/s）**。
+在 Orca 状态栏显示最近一次 **Orca 对话**请求的**首字延迟（TTFT）**与**输出速度（tokens/s）**。数据来自 Orca 自己的结构化对话日志，因此在 Orca 对话里使用任意 agent 或模型都能统计——不需要按 agent 分别适配，也不依赖外部工具。
 
 ```
-TTFT 2.0s · 245 tps
+TTFT 2.0s · ≈ 185 tps
 ```
 
-悬停可查看模型、输出 token 数以及 TTFT 的推导方式；请求结束后 15 秒内，状态项会以强调色高亮。
+悬停可查看 agent/模型、输出 token 数（标注为估算值）以及 TTFT 与 TPS 的推导方式；请求结束后 15 秒内或流式生成期间，状态项会以强调色高亮。
 
 ![状态栏](assets/screenshot-statusbar.png)
 
 ## 功能
 
-- **两个数字，一眼可见** — 当前 Claude Code 请求的首字延迟与生成速度。
-- **跟随你正在看的对话** — 以聚焦工作区为准选择要跟踪的 Claude 会话；切换项目即切换读数。
-- **宽度固定** — 用数字空格补齐，数值变化时状态栏不会抖动（`9 tps` → `158 tps` → `1204 tps`）。
-- **纯本地** — 只读 Claude Code 自己的会话记录，不经过代理、网关、网络请求或额外进程。
-- **不编造数据** — 响应没有 thinking 块时无法还原首字时间，显示 `TTFT —`，而不是给一个猜测值。
+- **两个数字，一眼可见** — 最近一次 Orca 对话轮次的首字延迟与生成速度。
+- **Orca 原生、与 agent 无关** — Worker 读取 Orca runtime 元数据，通过本地 IPC socket 调用 Orca 本地 runtime（`agent.list`、`agentSession.history`）；不解析 Claude Code、Codex、Pi 的本地会话文件。
+- **跨平台** — macOS 与 Linux 使用 runtime 的 unix socket，Windows 使用 named pipe；runtime 元数据文件通过 `ORCA_USER_DATA_PATH` 或各平台的 Orca 数据目录定位。
+- **流式生成时实时更新** — 轮次运行中按当前时间刷新速度；新轮次等待首个 token 时继续显示上一轮读数，不会突然清空。
+- **宽度固定** — 用 figure space 补齐，数值变化时状态栏不会抖动（`9 tps` → `158 tps` → `1204 tps`）。小于 1 秒的 TTFT 显示毫秒（如 ` 412ms`），1 秒到 99.9 秒保留一位小数，更长显示整秒。估算的速度前会加 `≈`。
+- **纯本地** — 只读取 Orca 的 runtime 元数据并与本机 Orca IPC socket 通信，不依赖代理、网关、magpie、网络请求或其他软件。
+- **不编造数据** — 无法得到首字时间时显示 `TTFT —`，而不是给一个猜测值；生成窗口不足 100 ms 或折算速度超过 10000 tps 时，速度显示 `— tps`，TTFT 仍保留。
 
 ## 安装
 
-需要 **Orca 1.4.248 或更高版本**，且 Claude Code 的会话记录位于 `~/.claude/projects/`。
+需要 **Orca 1.4.248 或更高版本**，不需要安装其他软件。
 
 - **插件目录** — 社区目录收录后：`orca plugin install lincq-cn.ttft-tps`
-- **从 GitHub 安装** — `orca plugin install lincq-cn/orca-ttft-tps@v0.1.0`
+- **从 GitHub 安装** — `orca plugin install lincq-cn/orca-ttft-tps@v0.3.0`
 - **从本地目录安装** — `orca plugin install /path/to/ttft-tps`
 
 这是 trusted worker：Orca 会要求你批准一次授权，并绑定到该版本的指纹。按提示用 `--approve <fingerprint>` 重新执行即可。
 
 ## 数字是怎么来的
 
-Worker 读取 `~/.claude/projects/<project>/<session>.jsonl` 下的 Claude Code 会话记录。它跟随聚焦工作区：`workspace.changed` 报告当前工作区，`agents.list` 把该工作区映射到 Claude 会话 id，随后持续增量读取该会话文件。本地工作区没有 Claude 会话时显示 `TTFT —`。
+Worker 每秒一次、并在收到 `agent.status.changed` 时立即执行：
 
-时间来自两类记录：
+1. 读取 `<Orca 用户数据目录>/orca-runtime.json`（若设置了 `ORCA_USER_DATA_PATH` 则优先使用；否则 macOS 为 `~/Library/Application Support/orca`，Windows 为 `%APPDATA%/Orca`，Linux 为 `~/.config/orca`）。从 `transports` 中取 `authToken` 与本地的 `unix` / `named-pipe` 传输方式（没有时回退到旧版 `transport` 字段）。
+2. 在该 socket 上调用 `agent.list`，跟随最新的 working 状态的 `chat` 会话（没有 working 会话时取最新 chat 会话）。终端会话不参与，因为 Orca 的结构化日志只覆盖对话。
+3. 调用 `agentSession.history { sessionId, direction: 'tail', limit: 80 }`，根据返回的日志页计算指标。
 
-- `api-request` — `timestamp` 是请求发出的时间。
-- `assistant` — `timestamp` 是该内容块完成的时间；第 0 个块携带 `thinkingDurationMs`。
+### 计算公式
+
+Orca 的日志把每个对话轮次存成 `turn` item，带 `requestedAt`、`startedAt`、`completedAt`，消息与工具调用 item 带 `observedAt`：
 
 ```
-firstTokenAt = block0.timestamp - thinkingDurationMs
-TTFT         = firstTokenAt - api-request.timestamp
-TPS          = output_tokens / (lastBlock.timestamp - firstTokenAt)
+TTFT = turn.startedAt - turn.requestedAt
 ```
 
-读取是增量的：首次只读文件末尾 1 MB，之后只读新增字节。Worker 每秒轮询一次，仅在渲染文本变化时更新状态项。
+`startedAt` 是 Orca 收到 provider 首个 token 的时间（与底层 agent 记录的首 token 时间一致）。
+
+TPS 只衡量该轮次的**最后一个模型步骤**。工具调用之后的 reasoning/assistant 消息会开启新的 provider 步骤；连续的工具调用仍属于同一步骤：
+
+```
+stepStart = startedAt                       （单步轮次）
+          = 最后一步首个 item 的 observedAt  （多步轮次，最后一个工具结果之后）
+end       = completedAt                     （已完成的轮次）
+          = now                             （运行中的轮次）
+TPS       = 最后一步的估算输出 token 数 / (end - stepStart)
+```
+
+只统计最后一步的 reasoning 文本、assistant 文本与工具调用输入；工具结果、用户消息和状态项不计入输出。
+
+### 输出 token 为估算值
+
+Orca 不会在日志中持久化逐请求的 output token 数，因此插件在本地根据最后一步的文本估算：拉丁词约每 4.6 个字符 1 个 token，中日韩文字约每字 0.9 个 token（假名 0.6），标点与符号约 1 个 token。状态栏会在估算速度前加 `≈`，悬停提示也会说明这是估算值。
+
+如果 Orca 日志某天为单步轮次提供了精确的 `contextUsage.used.kind = 'estimate'` 记录且包含 `usage.outputTokens`，插件会直接使用该精确值并去掉 `≈`。
+
+### 通用规则
+
+只有生成窗口至少 100 ms、输出 token 大于 0 且原始速度不超过 10000 tps 时才给出 TPS，否则为 `— tps`；这能过滤掉时间戳只差几毫秒的异常轮次。Worker 仅在渲染文本变化时更新状态项。
 
 ![数据流](assets/screenshot-flow.png)
 
-## 什么时候为空或隐藏
+## 什么时候为空
 
-- **`TTFT —`** — 响应没有 thinking 块，首字时间无法还原；tokens/s 也一并隐藏，因为它的分母依赖同一个时间戳。实际使用中绝大多数 Claude Code 请求都包含 thinking。
-- **隐藏** — 当前工作区位于另一台 Orca 主机（配对的服务器或 SSH 主机）。它的会话记录在那一台机器上；切回本地工作区后状态项会回来。
-- **空闲后置空** — Orca 尚未报告工作区时（启动后的最初时刻）会使用最新的会话记录；这个全局回退在 5 分钟无写入后置空。已被跟随的会话则保留最后一次请求的读数。
+- **`TTFT —`** — 还没有 chat 会话，或最新轮次尚缺 `requestedAt`/`startedAt`。新轮次等待首个 token 期间会继续显示上一轮指标。
+- **`— tps`** — 有 TTFT，但生成窗口不足 100 ms、最后一步没有输出 token，或原始速度超过 10000 tps（时间戳异常）。
+- **等待中** — 没有列出任何 Orca chat 会话时，悬停提示会说明正在等待 Orca 对话请求。
+
+在终端面板中运行的 agent（Claude Code / Codex / Pi）在 Orca 里不是结构化 chat 会话，不在本插件统计范围内。
 
 ## 隐私
 
-插件只读取 Claude Code 已经写在本机的文件，不上传、不写入远程日志、不经过代理。它申请 `workspace:read` 与 `agent:read` 是为了知道当前聚焦的工作区与对话；文件访问来自 worker 自身的 Node 权限。
+插件只读取 Orca 的 runtime 元数据文件，并向本机 Orca IPC socket 发送请求；不读取各 agent 的会话记录文件，不上传、不写入远程日志、不经过代理。它申请 `agent:read` 是为了接收 `agent.status.changed` 事件；runtime socket 访问来自 worker 自身的 Node 权限。
 
 ## 开发
 
 ```sh
 orca plugin validate .
-orca plugin test .          # 解析器单元测试
+orca plugin test .          # 指标、runtime RPC 与 worker 测试
 orca plugin check .         # manifest 与贡献点检查
 npx tsc -p .                # 类型检查
 orca plugin dev watch .     # 载入 Orca、输出日志、保存即重载；Ctrl-C 卸载

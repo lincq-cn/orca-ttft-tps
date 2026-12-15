@@ -1,53 +1,389 @@
-import { open, readdir, stat } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
+import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { MetricsStore, formatStatus, splitLines } from './metrics'
+import { MetricsStore, formatStatus } from './metrics'
+import type { RequestMetrics } from './metrics'
 
 const STATUS_ID = 'ttft-tps'
 const POLL_MS = 1000
-/** On first sight only the tail is read; transcripts can be hundreds of MB. */
-const TAIL_BYTES = 1024 * 1024
-/** Hide metrics for sessions that stopped writing this long ago. */
-const IDLE_MS = 5 * 60 * 1000
-/** A freshly started chat may not have written its transcript yet. */
-const LOOKUP_RETRY_MS = 2000
-/** Keep asking the host for the workspace's agent until a session appears. */
-const AGENTS_RETRY_MS = 3000
+const RPC_TIMEOUT_MS = 5000
+const HISTORY_LIMIT = 80
+const RUNTIME_FILE = 'orca-runtime.json'
+const LOCAL_TRANSPORT_KINDS = new Set(['unix', 'named-pipe', 'pipe', 'windows-pipe'])
 
-type Transcript = {
-  path: string
-  mtimeMs: number
-  size: number
+export type RuntimeTransport = {
+  kind: string
+  endpoint: string
 }
 
-type Tail = Transcript & {
-  offset: number
-  carry: string
+export type RuntimeMetadata = {
+  authToken: string
+  transports?: RuntimeTransport[]
+  transport?: RuntimeTransport
+}
+
+export type RuntimeResponse = {
+  id?: unknown
+  ok?: boolean
+  result?: unknown
+  error?: { code?: string; message?: string }
+}
+
+export type AgentRow = {
+  id: string
+  kind: string | null
+  agent: string | null
+  state: string | null
+  worktreeId: string | null
+  title: string | null
+  updatedAt: number | null
+  paneKey: string | null
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function parseTransport(value: unknown): RuntimeTransport | null {
+  const record = asRecord(value)
+  if (!record) return null
+  const kind = nonEmptyString(record.kind)
+  const endpoint = nonEmptyString(record.endpoint)
+  if (!kind || !endpoint) return null
+  return { kind, endpoint }
+}
+
+export function parseRuntimeMetadata(text: string): RuntimeMetadata | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const record = asRecord(parsed)
+  if (!record) return null
+  const authToken = nonEmptyString(record.authToken)
+  if (!authToken) return null
+  const transports: RuntimeTransport[] = []
+  if (Array.isArray(record.transports)) {
+    for (const value of record.transports) {
+      const transport = parseTransport(value)
+      if (transport) transports.push(transport)
+    }
+  }
+  const legacy = parseTransport(record.transport)
+  return {
+    authToken,
+    transports,
+    ...(legacy ? { transport: legacy } : {})
+  }
+}
+
+/**
+ * Picks a local IPC transport (unix socket on macOS/Linux, named pipe on
+ * Windows). WebSocket transports are skipped because Orca's local websocket
+ * requires the E2EE pairing handshake, which a plugin cannot perform.
+ */
+export function selectLocalTransport(metadata: RuntimeMetadata): RuntimeTransport | null {
+  const all = [
+    ...(metadata.transports ?? []),
+    ...(metadata.transport ? [metadata.transport] : [])
+  ]
+  const byKind = all.find((transport) => LOCAL_TRANSPORT_KINDS.has(transport.kind.toLowerCase()))
+  if (byKind) return byKind
+  return all.find((transport) => transport.endpoint.startsWith('/') || transport.endpoint.startsWith('\\\\')) ?? null
+}
+
+export function runtimeMetadataCandidates(
+  platform: string,
+  env: Record<string, string | undefined>,
+  home: string
+): string[] {
+  const explicit = nonEmptyString(env.ORCA_USER_DATA_PATH)
+  if (explicit) return [join(explicit, RUNTIME_FILE)]
+  if (platform === 'win32') {
+    const appData = nonEmptyString(env.APPDATA) ?? join(home, 'AppData', 'Roaming')
+    return unique([join(appData, 'Orca', RUNTIME_FILE), join(appData, 'orca', RUNTIME_FILE)])
+  }
+  if (platform === 'darwin') {
+    const appSupport = join(home, 'Library', 'Application Support')
+    return unique([join(appSupport, 'orca', RUNTIME_FILE), join(appSupport, 'Orca', RUNTIME_FILE)])
+  }
+  const configHome = nonEmptyString(env.XDG_CONFIG_HOME) ?? join(home, '.config')
+  return unique([join(configHome, 'orca', RUNTIME_FILE), join(configHome, 'Orca', RUNTIME_FILE)])
+}
+
+function unique(paths: string[]): string[] {
+  return [...new Set(paths)]
+}
+
+/**
+ * Sends one newline-delimited JSON request to Orca's local runtime socket and
+ * waits for the reply with the matching id. The id must be a string: numeric
+ * ids are rejected by the runtime.
+ */
+export function sendRuntimeRequest(
+  endpoint: string,
+  authToken: string,
+  method: string,
+  params: unknown,
+  timeoutMs = RPC_TIMEOUT_MS
+): Promise<RuntimeResponse> {
+  return new Promise((resolve, reject) => {
+    const id = `ttft-tps-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    let settled = false
+    let buffer = ''
+    const socket = createConnection(endpoint)
+    const finish = (callback: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      try {
+        socket.destroy()
+      } catch {
+        // The socket may already be closed.
+      }
+      callback()
+    }
+    const timeout = setTimeout(() => {
+      finish(() => reject(new Error(`Orca runtime RPC timeout: ${method}`)))
+    }, timeoutMs)
+    socket.on('connect', () => {
+      try {
+        socket.write(`${JSON.stringify({ id, authToken, method, params })}\n`)
+      } catch (error) {
+        finish(() => reject(error instanceof Error ? error : new Error(String(error))))
+      }
+    })
+    socket.on('data', (chunk: unknown) => {
+      if (typeof chunk === 'string') buffer += chunk
+      else if (chunk instanceof Uint8Array) buffer += new TextDecoder().decode(chunk)
+      else buffer += String(chunk)
+      let newline = buffer.indexOf('\n')
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim()
+        buffer = buffer.slice(newline + 1)
+        newline = buffer.indexOf('\n')
+        if (!line) continue
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(line)
+        } catch {
+          continue
+        }
+        const record = asRecord(parsed)
+        if (!record) continue
+        if (record.id === id || String(record.id) === id) {
+          finish(() => resolve(record as RuntimeResponse))
+          return
+        }
+      }
+    })
+    socket.on('error', (error: unknown) => {
+      finish(() => reject(error instanceof Error ? error : new Error(String(error))))
+    })
+    socket.on('close', () => {
+      finish(() => reject(new Error(`Orca runtime connection closed before reply: ${method}`)))
+    })
+  })
+}
+
+export class RuntimeClient {
+  private readonly candidates: () => string[]
+  private cached: { endpoint: string; authToken: string } | null = null
+
+  constructor(candidates?: () => string[]) {
+    this.candidates =
+      candidates ?? (() => runtimeMetadataCandidates(process.platform, process.env, homedir()))
+  }
+
+  invalidate(): void {
+    this.cached = null
+  }
+
+  private async target(): Promise<{ endpoint: string; authToken: string }> {
+    if (this.cached) return this.cached
+    let lastError: unknown = null
+    for (const path of this.candidates()) {
+      try {
+        const text = await readFile(path, 'utf8')
+        const metadata = parseRuntimeMetadata(text)
+        if (!metadata) continue
+        const transport = selectLocalTransport(metadata)
+        if (!transport) continue
+        this.cached = { endpoint: transport.endpoint, authToken: metadata.authToken }
+        return this.cached
+      } catch (error) {
+        lastError = error
+      }
+    }
+    throw new Error(
+      `Orca runtime metadata unavailable (未找到 Orca runtime): ${
+        lastError instanceof Error ? lastError.message : 'not found'
+      }`
+    )
+  }
+
+  async call(method: string, params: unknown, timeoutMs = RPC_TIMEOUT_MS): Promise<RuntimeResponse> {
+    const target = await this.target()
+    try {
+      return await sendRuntimeRequest(target.endpoint, target.authToken, method, params, timeoutMs)
+    } catch (error) {
+      this.invalidate()
+      throw error
+    }
+  }
+}
+
+export function parseAgentList(result: unknown): AgentRow[] {
+  const record = asRecord(result)
+  const raw = record && Array.isArray(record.agents) ? record.agents : []
+  const agents: AgentRow[] = []
+  for (const value of raw) {
+    const agent = asRecord(value)
+    if (!agent) continue
+    const id =
+      nonEmptyString(agent.id) ??
+      nonEmptyString(agent.sessionId) ??
+      nonEmptyString(agent.orcaSessionId)
+    if (!id) continue
+    agents.push({
+      id,
+      kind: nonEmptyString(agent.kind),
+      agent: nonEmptyString(agent.agent),
+      state: nonEmptyString(agent.state),
+      worktreeId: nonEmptyString(agent.worktreeId),
+      title: nonEmptyString(agent.title),
+      updatedAt: finiteNumber(agent.updatedAt),
+      paneKey: nonEmptyString(agent.paneKey)
+    })
+  }
+  return agents
+}
+
+/**
+ * Picks the Orca chat session to report on: the working chat with the newest
+ * activity, otherwise the chat with the newest activity. Terminal sessions are
+ * ignored because Orca's structured journal only covers chat sessions.
+ */
+export function pickChatSession(agents: readonly AgentRow[], current: string | null): AgentRow | null {
+  const chats = agents.filter((agent) => agent.kind === 'chat')
+  if (chats.length === 0) return null
+  const working = chats.filter((agent) => agent.state === 'working')
+  const pool = working.length > 0 ? working : chats
+  let best = pool[0]
+  for (const agent of pool) {
+    const diff = (agent.updatedAt ?? 0) - (best.updatedAt ?? 0)
+    if (diff > 0 || (diff === 0 && agent.id === current)) best = agent
+  }
+  if (current !== null) {
+    const existing = pool.find((agent) => agent.id === current)
+    // Between two actively working chats, keep the followed one unless the
+    // other has clearly newer activity, so parallel work does not make the
+    // status bar flip back and forth.
+    if (
+      existing &&
+      existing.state === 'working' &&
+      best.state === 'working' &&
+      (existing.updatedAt ?? 0) >= (best.updatedAt ?? 0) - 1500
+    ) {
+      return existing
+    }
+  }
+  return best
 }
 
 let timer: ReturnType<typeof setInterval> | undefined
-let tail: Tail | null = null
+let client: RuntimeClient | null = null
 let store = new MetricsStore()
+let currentSessionId: string | null = null
+let currentAgent: string | null = null
 let lastSignature = ''
 let lastError = ''
+let polling = false
 
-/** The focused Orca workspace, and the Claude session shown inside it. */
-let workspaceId: string | null = null
-let sessionId: string | null = null
-let sessionPath: string | null = null
-let lastLookupAt = 0
-let lastAgentsAt = 0
-/** A workspace on another Orca host cannot be queried from this one. */
-let agentsUnavailable = false
-/**
- * The focused workspace lives on another Orca host (or cannot be addressed at
- * all): its transcripts are not on this machine, so the status item is hidden
- * instead of showing an empty `—`.
- */
-let unreachable = false
-/** Signature marker for the hidden state; never collides with a rendered status. */
-const HIDDEN = 'hidden'
+async function publish(orca: OrcaWorkerApi, metrics: RequestMetrics | null): Promise<void> {
+  const status = formatStatus(metrics, Date.now())
+  const signature = `${status.text}|${status.tooltip}|${status.tone}`
+  if (signature === lastSignature) return
+  try {
+    await orca.host.call('statusBar.update', {
+      id: STATUS_ID,
+      text: status.text,
+      tooltip: status.tooltip,
+      tone: status.tone,
+      visible: true
+    })
+  } catch (error) {
+    lastSignature = ''
+    throw error
+  }
+  lastSignature = signature
+}
+
+async function pollOnce(orca: OrcaWorkerApi, runtime: RuntimeClient): Promise<void> {
+  const agentsResponse = await runtime.call('agent.list', {})
+  if (agentsResponse.ok !== true) {
+    throw new Error(agentsResponse.error?.message ?? 'Orca runtime agent.list failed')
+  }
+  const chosen = pickChatSession(parseAgentList(agentsResponse.result), currentSessionId)
+  if (!chosen) {
+    currentSessionId = null
+    currentAgent = null
+    store.clear()
+    await publish(orca, null)
+    return
+  }
+  if (chosen.id !== currentSessionId) {
+    orca.log(
+      `ttft-tps: following Orca chat session ${chosen.id}${chosen.agent ? ` (${chosen.agent})` : ''}`
+    )
+    currentSessionId = chosen.id
+    currentAgent = chosen.agent
+    store.clear()
+  }
+  const historyResponse = await runtime.call('agentSession.history', {
+    sessionId: chosen.id,
+    direction: 'tail',
+    limit: HISTORY_LIMIT
+  })
+  if (historyResponse.ok !== true) {
+    const message = historyResponse.error?.message ?? 'Orca runtime agentSession.history failed'
+    if (/not_found|unknown|identity_required|no_such/i.test(message)) {
+      currentSessionId = null
+      currentAgent = null
+      store.clear()
+    }
+    throw new Error(message)
+  }
+  const result = asRecord(historyResponse.result)
+  const page = asRecord(result?.page) ?? result
+  const metrics = store.ingestHistory(page, Date.now(), {
+    sessionId: chosen.id,
+    agent: chosen.agent ?? currentAgent
+  })
+  await publish(orca, metrics)
+}
+
+async function poll(orca: OrcaWorkerApi): Promise<void> {
+  if (polling || !client) return
+  polling = true
+  try {
+    await pollOnce(orca, client)
+  } finally {
+    polling = false
+  }
+}
 
 export default function activate(orca: OrcaWorkerApi): void {
   const report = (error: unknown): void => {
@@ -57,391 +393,35 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`ttft-tps: ${message}`)
     }
   }
+  client = new RuntimeClient()
+  store = new MetricsStore()
+  currentSessionId = null
+  currentAgent = null
+  lastSignature = ''
+  lastError = ''
+  polling = false
 
-  orca.events.on('workspace.changed', (payload) => {
-    const context = payload.context
-    const next = context?.workspaceId ?? null
-    if (next !== workspaceId) {
-      orca.log(`ttft-tps: workspace ${next ?? 'none'}`)
-      workspaceId = next
-      agentsUnavailable = false
-      unreachable = false
-      switchSession(null)
-      if (next !== null) {
-        void detectRemote(orca, next, context?.displayName ?? '', context?.branch ?? '').catch(report)
-      }
-    }
-    void refreshAgents(orca).catch(report)
-  })
-
-  orca.events.on('agent.status.changed', (payload) => {
-    if (unreachable) return
-    if (workspaceId === null) workspaceId = payload.workspaceId ?? null
-    if (workspaceId !== null && payload.workspaceId !== null && payload.workspaceId !== workspaceId) {
-      return
-    }
-    // An agent event may mean the host can address this workspace again.
-    agentsUnavailable = false
-    if (!payload.sessionId) return
-    // A finished agent keeps the chat visible; a busy one is what the user is watching.
-    if (payload.state === 'done' && sessionId !== null) return
-    if (payload.sessionId !== sessionId) {
-      orca.log(`ttft-tps: following session ${payload.sessionId}`)
-      switchSession(payload.sessionId)
-    }
-  })
-
-  const run = (): void => {
-    void poll(orca).catch(report)
+  const refresh = (): void => {
+    void poll(orca).catch(async (error) => {
+      report(error)
+      if (lastSignature === '') await publish(orca, null).catch(() => {})
+    })
   }
-  run()
-  timer = setInterval(run, POLL_MS)
+  orca.events.on('agent.status.changed', refresh)
+  refresh()
+  timer = setInterval(refresh, POLL_MS)
 }
 
 export function deactivate(): void {
-  if (timer !== undefined) clearInterval(timer)
-  timer = undefined
-  tail = null
-  store = new MetricsStore()
+  if (timer !== undefined) {
+    clearInterval(timer)
+    timer = undefined
+  }
+  client = null
+  store.clear()
+  currentSessionId = null
+  currentAgent = null
   lastSignature = ''
   lastError = ''
-  workspaceId = null
-  sessionId = null
-  sessionPath = null
-  lastLookupAt = 0
-  lastAgentsAt = 0
-  agentsUnavailable = false
-  unreachable = false
-}
-
-function switchSession(next: string | null): void {
-  sessionId = next
-  sessionPath = null
-  lastLookupAt = 0
-  tail = null
-  store = new MetricsStore()
-}
-
-async function poll(orca: OrcaWorkerApi): Promise<void> {
-  if (unreachable) {
-    await publish(orca, null)
-    return
-  }
-  const root = join(homedir(), '.claude', 'projects')
-  const now = Date.now()
-  const target = await resolveTranscript(orca, root, now)
-  if (!target) {
-    if (tail !== null) {
-      tail = null
-      store = new MetricsStore()
-    }
-    await publish(orca, null)
-    return
-  }
-
-  if (!tail || tail.path !== target.path || target.size < tail.offset) {
-    await seed(target)
-  } else if (target.size > tail.offset) {
-    const chunk = await readRange(target.path, tail.offset, target.size)
-    tail.offset = target.size
-    ingest(new TextDecoder().decode(chunk))
-  }
-
-  if (tail !== null) tail.mtimeMs = target.mtimeMs
-  await publish(orca, target.mtimeMs)
-}
-
-/**
- * Follows the Claude session of the focused workspace. Before Orca reports a
- * workspace (first moments after startup) the newest transcript is used.
- */
-async function resolveTranscript(
-  orca: OrcaWorkerApi,
-  root: string,
-  now: number
-): Promise<Transcript | null> {
-  if (workspaceId === null) return newestTranscript(root)
-
-  if (sessionId === null) {
-    if (now - lastAgentsAt >= AGENTS_RETRY_MS) {
-      lastAgentsAt = now
-      await refreshAgents(orca)
-    }
-    return null
-  }
-
-  if (sessionPath !== null) {
-    try {
-      const info = await stat(sessionPath)
-      return { path: sessionPath, mtimeMs: info.mtimeMs, size: info.size }
-    } catch {
-      sessionPath = null
-    }
-  }
-
-  if (now - lastLookupAt < LOOKUP_RETRY_MS) return null
-  lastLookupAt = now
-  sessionPath = await findSessionFile(root, sessionId)
-  if (sessionPath === null) return null
-  try {
-    const info = await stat(sessionPath)
-    return { path: sessionPath, mtimeMs: info.mtimeMs, size: info.size }
-  } catch {
-    sessionPath = null
-    return null
-  }
-}
-
-/**
- * Asks the host which machine the focused workspace lives on. A remote
- * workspace keeps its Claude transcript on that machine, so nothing can be
- * shown here; the status item is hidden until a local workspace is focused.
- */
-async function detectRemote(
-  orca: OrcaWorkerApi,
-  id: string,
-  name: string,
-  branch: string
-): Promise<void> {
-  let remote: boolean
-  try {
-    const { workspaces } = await orca.host.call('workspace.list', undefined)
-    remote = hostIsRemote(workspaces, id, name, branch)
-  } catch {
-    // Host API without workspace.list: keep following the session as before.
-    return
-  }
-  if (workspaceId !== id || remote === unreachable) return
-  unreachable = remote
-  agentsUnavailable = false
-  switchSession(null)
-  await publish(orca, null)
-}
-
-export type WorkspaceRow = {
-  id: string
-  name?: string | null
-  branch?: string | null
-  hostId: string | null
-}
-
-/** True when every row matching the focused workspace lives on another host. */
-export function hostIsRemote(
-  rows: readonly WorkspaceRow[],
-  id: string,
-  name: string,
-  branch: string
-): boolean {
-  const byId = rows.find((row) => row.id === id)
-  // The focused context may name a worktree by identity rather than by the id
-  // `workspace.list` gives it, so fall back to name + branch.
-  const matches = byId
-    ? [byId]
-    : rows.filter(
-        (row) => row.name === name && (row.branch ?? '') === (branch ?? '')
-      )
-  if (matches.length === 0) return false
-  return matches.every((row) => row.hostId !== null && row.hostId !== 'local')
-}
-
-async function refreshAgents(orca: OrcaWorkerApi): Promise<void> {
-  if (workspaceId === null || agentsUnavailable || unreachable) return
-  lastAgentsAt = Date.now()
-  let agents: AgentLike[]
-  try {
-    ;({ agents } = await orca.host.call('agents.list', { workspaceId }))
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    // A workspace on another Orca host: stop retrying until something changes.
-    if (/selector_not_found|no workspace/i.test(message)) {
-      agentsUnavailable = true
-      if (!unreachable) {
-        unreachable = true
-        switchSession(null)
-      }
-    }
-    throw error
-  }
-  const chosen = await pickAgentSession(agents)
-  if (chosen === null) {
-    if (sessionId !== null) switchSession(null)
-    return
-  }
-  if (chosen !== sessionId) {
-    orca.log(
-      `ttft-tps: agents ${agents
-        .map((agent) => `${agent.agent ?? '?'}:${agent.state}:${agent.sessionId?.slice(0, 8) ?? '-'}`)
-        .join(', ')}`
-    )
-    orca.log(`ttft-tps: following session ${chosen}`)
-    switchSession(chosen)
-  }
-}
-
-export type AgentLike = {
-  agent?: string | null
-  state: 'working' | 'blocked' | 'waiting' | 'done'
-  stateStartedAt: number
-  sessionId?: string | null
-}
-
-type TranscriptLookup = (sessionId: string) => Promise<string | null>
-
-/** The session the person is most likely looking at: busy first, then newest. */
-export async function pickAgentSession(
-  agents: readonly AgentLike[],
-  lookup: TranscriptLookup = defaultLookup
-): Promise<string | null> {
-  const withSession = agents.filter(
-    (agent): agent is AgentLike & { sessionId: string } => typeof agent.sessionId === 'string'
-  )
-  if (withSession.length === 0) return null
-  withSession.sort((a, b) => rank(b) - rank(a))
-
-  // A terminal can have a session id before its transcript exists (a brand-new
-  // chat); prefer a session that already has one, so an empty background
-  // terminal does not blank the number.
-  for (const agent of withSession) {
-    if (await lookup(agent.sessionId)) return agent.sessionId
-  }
-  return withSession[0].sessionId
-}
-
-function defaultLookup(sessionId: string): Promise<string | null> {
-  return findSessionFile(join(homedir(), '.claude', 'projects'), sessionId)
-}
-
-function rank(agent: AgentLike): number {
-  const stateScore = agent.state === 'working' ? 3 : agent.state === 'done' ? 1 : 2
-  return stateScore * 1e15 + agent.stateStartedAt
-}
-
-async function seed(target: Transcript): Promise<void> {
-  const start = Math.max(0, target.size - TAIL_BYTES)
-  const chunk = await readRange(target.path, start, target.size)
-  let text = new TextDecoder().decode(chunk)
-  if (start > 0) {
-    // The tail may begin mid-line; drop that fragment.
-    const newline = text.indexOf('\n')
-    text = newline === -1 ? '' : text.slice(newline + 1)
-  }
-  store = new MetricsStore()
-  tail = { path: target.path, mtimeMs: target.mtimeMs, size: target.size, offset: target.size, carry: '' }
-  ingest(text)
-}
-
-function ingest(text: string): void {
-  if (!tail) return
-  const { lines, carry } = splitLines(text, tail.carry)
-  tail.carry = carry
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    try {
-      store.ingest(JSON.parse(trimmed))
-    } catch {
-      // A malformed line must not stop the tail.
-    }
-  }
-}
-
-async function publish(orca: OrcaWorkerApi, mtimeMs: number | null): Promise<void> {
-  if (unreachable) {
-    if (lastSignature === HIDDEN) return
-    lastSignature = HIDDEN
-    await orca.host.call('statusBar.update', { id: STATUS_ID, visible: false })
-    return
-  }
-  const now = Date.now()
-  // A followed session keeps showing its last request; only the global fallback
-  // goes blank once nothing has been written for a while.
-  const idle =
-    workspaceId === null && mtimeMs !== null && now - mtimeMs > IDLE_MS
-  const status = formatStatus(idle ? null : store.latest(), now)
-  const signature = `${status.text}|${status.tooltip}|${status.tone}|shown`
-  if (signature === lastSignature) return
-  lastSignature = signature
-  await orca.host.call('statusBar.update', {
-    id: STATUS_ID,
-    text: status.text,
-    tooltip: status.tooltip,
-    tone: status.tone,
-    visible: true
-  })
-}
-
-/** Finds `~/.claude/projects/<project>/<sessionId>.jsonl`. */
-async function findSessionFile(root: string, id: string): Promise<string | null> {
-  let dirs: string[]
-  try {
-    dirs = await readdir(root)
-  } catch {
-    return null
-  }
-  const file = `${id}.jsonl`
-  for (const dir of dirs) {
-    const path = join(root, dir, file)
-    try {
-      await stat(path)
-      return path
-    } catch {
-      // Not in this project folder.
-    }
-  }
-  return null
-}
-
-async function newestTranscript(root: string): Promise<Transcript | null> {
-  let dirs: string[]
-  try {
-    dirs = await readdir(root)
-  } catch {
-    return null
-  }
-
-  let best: Transcript | null = null
-  await Promise.all(
-    dirs.map(async (dir) => {
-      let files: string[]
-      try {
-        files = await readdir(join(root, dir))
-      } catch {
-        return
-      }
-      await Promise.all(
-        files
-          .filter((file) => file.endsWith('.jsonl'))
-          .map(async (file) => {
-            const path = join(root, dir, file)
-            try {
-              const info = await stat(path)
-              if (!best || info.mtimeMs > best.mtimeMs) {
-                best = { path, mtimeMs: info.mtimeMs, size: info.size }
-              }
-            } catch {
-              // The session may be removed between readdir and stat.
-            }
-          })
-      )
-    })
-  )
-  return best
-}
-
-async function readRange(path: string, start: number, end: number): Promise<Uint8Array> {
-  const length = Math.max(0, end - start)
-  if (length === 0) return new Uint8Array(0)
-  const handle = await open(path, 'r')
-  try {
-    const buffer = new Uint8Array(length)
-    let read = 0
-    while (read < length) {
-      const { bytesRead } = await handle.read(buffer, read, length - read, start + read)
-      if (bytesRead <= 0) break
-      read += bytesRead
-    }
-    return buffer.subarray(0, read)
-  } finally {
-    await handle.close()
-  }
+  polling = false
 }

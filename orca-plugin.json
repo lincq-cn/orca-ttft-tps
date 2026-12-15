@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "ttft-tps",
   "name": "TTFT / TPS",
-  "version": "0.1.0",
-  "description": "Shows Claude Code's latest request latency and output speed in Orca's status bar. 在 Orca 状态栏显示 Claude Code 最近一次请求的首字延迟与输出速度。",
+  "version": "0.3.0",
+  "description": "Shows the latest Orca chat request's time to first token and output speed in Orca's status bar. Works for any agent or model in Orca chat, on macOS, Windows and Linux, with no proxy or external tools. 在 Orca 状态栏显示最近一次 Orca 对话请求的首字延迟与输出速度；适用于 Orca 对话里的任意 agent 与模型，支持 macOS、Windows、Linux，不依赖代理或外部工具。",
   "author": {
     "name": "林垂铨",
     "url": "https://www.lincq.cn"
@@ -20,13 +20,13 @@
     {
       "path": "assets/screenshot-statusbar.png",
       "alt": "The Orca status bar item with TTFT and tps values circled and explained. 圈出并解释状态栏中的 TTFT 与 tps 读数。",
-      "caption": "TTFT and output speed for the Claude Code session you are watching. 当前 Claude Code 会话的首字延迟与输出速度。",
+      "caption": "TTFT and output speed for the latest Orca chat request. 最近一次 Orca 对话请求的首字延迟与输出速度。",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-flow.png",
-      "alt": "Diagram of Claude Code transcript entries feeding the TTFT and tps formula. 从 Claude Code 会话记录推导 TTFT 与 tps 的流程图。",
-      "caption": "Reads the local transcript incrementally; no proxy or gateway. 增量读取本地会话记录，不依赖代理或网关。",
+      "alt": "Diagram of Orca chat journal entries feeding the TTFT and tps formula. 从 Orca 对话日志推导 TTFT 与 tps 的流程图。",
+      "caption": "Reads Orca's own chat journal over the local runtime socket. 通过本地 runtime socket 读取 Orca 自己的对话日志。",
       "theme": "dark"
     }
   ],
@@ -38,17 +38,11 @@
   "main": "src/worker.ts",
   "capabilities": [
     {
-      "kind": "workspace:read"
-    },
-    {
       "kind": "agent:read"
     }
   ],
   "contributes": {
     "events": [
-      {
-        "on": "workspace.changed"
-      },
       {
         "on": "agent.status.changed"
       }
@@ -59,7 +53,7 @@
         "text": "TTFT —",
         "icon": "gauge",
         "tone": "neutral",
-        "tooltip": "Claude Code's latest request: time to first token and output speed. Claude Code 最近一次请求的首字延迟与输出速度。"
+        "tooltip": "Latest Orca chat request: time to first token and output speed. 最近一次 Orca 对话请求的首字延迟与输出速度。"
       }
     ]
   }

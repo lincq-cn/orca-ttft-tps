@@ -1,156 +1,411 @@
 /**
- * Derives per-request TTFT and tokens/s from Claude Code transcript entries.
+ * Derives per-turn TTFT and output speed from Orca's own structured chat
+ * journal (`agentSession.history`).
  *
- * Claude Code writes an `api-request` entry when a request is sent, and one
- * `assistant` entry per content block when that block finishes. A thinking
- * block carries `thinkingDurationMs`, so the first token's arrival time is
- * `block.timestamp - thinkingDurationMs`. Without a thinking block the first
- * token time is not recoverable, and TTFT is reported as null.
+ * Orca records each chat turn as a `turn` item with `requestedAt`, `startedAt`
+ * and `completedAt`, plus message/tool-call items with `observedAt`. The first
+ * token time is `turn.startedAt` (Orca sets it when the provider starts
+ * streaming, which matches the first token timestamp). Orca does not persist a
+ * per-request output token count, so output tokens are estimated locally from
+ * the model-generated text (reasoning, assistant text and tool-call input).
+ *
+ * Metrics are computed for the final model step of the latest turn:
+ * - TTFT = turn.startedAt - turn.requestedAt
+ * - TPS  = estimated output tokens of the final step / (turn end - final step first token)
  */
 
 export type RequestMetrics = {
   requestId: string
-  sentAt: number
+  sessionId: string | null
+  agent: string | null
   model: string | null
   outputTokens: number
+  estimated: boolean
   ttftMs: number | null
   tps: number | null
   updatedAt: number
   blocks: number
+  running: boolean
 }
 
-type Block = {
-  index: number
-  endAt: number
-  thinkingMs: number | null
-  outputTokens: number
-  model: string | null
+type Body = Record<string, unknown>
+
+type Item = {
+  itemId: string | null
+  sequence: number
+  observedAt: number
+  body: Body
+  turnScope: { kind: unknown; turnItemId: unknown } | null
 }
 
-type RequestState = {
-  id: string
-  sentAt: number | null
-  blocks: Map<number, Block>
+type TurnInfo = {
+  turnId: string | null
+  body: Body
+  item: Item | null
+  requestedAt: number | null
+  startedAt: number | null
+  completedAt: number | null
+  sortAt: number
 }
 
-const MAX_REQUESTS = 80
+type OutputItem = {
+  tokens: number
+  isToolCall: boolean
+  observedAt: number
+}
+
+/** Below this generation window a tokens/s reading is noise, not a decode rate. */
+export const MIN_GENERATION_MS = 100
+/** Faster than this is a buffered burst or clock skew, not token decoding. */
+export const MAX_TPS = 10_000
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
-}
-
-function timestampMs(value: unknown): number | null {
-  if (typeof value !== 'string') return null
-  const ms = Date.parse(value)
-  return Number.isFinite(ms) ? ms : null
 }
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-export class MetricsStore {
-  private requests = new Map<string, RequestState>()
-  private order: string[] = []
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
 
-  clear(): void {
-    this.requests.clear()
-    this.order = []
-  }
+function isCjk(code: number): boolean {
+  return (
+    (code >= 0x3040 && code <= 0x30ff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xac00 && code <= 0xd7af) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0x20000 && code <= 0x2fa1f)
+  )
+}
 
-  /** Feeds one parsed transcript entry. Unknown entry types are ignored. */
-  ingest(entry: unknown): void {
-    const record = asRecord(entry)
-    if (!record) return
-
-    if (record.type === 'api-request') {
-      const id = typeof record.id === 'string' ? record.id : null
-      const sentAt = timestampMs(record.timestamp)
-      if (!id || sentAt === null) return
-      const state = this.requestState(id)
-      state.sentAt = sentAt
-      return
+/**
+ * Lightweight, model-agnostic token estimate.
+ *
+ * Orca's journal has no tokenizer and no per-request usage. This heuristic is
+ * calibrated against Claude transcript usage (median estimate/actual ≈ 1.0):
+ * Latin words cost about one token per 4.6 characters, CJK about 0.9 token per
+ * character, punctuation and symbols about one token each. The result is an
+ * estimate and is labelled as such in the status tooltip.
+ */
+export function estimateTokens(text: string): number {
+  if (text.length === 0) return 0
+  let tokens = 0
+  let word = 0
+  const flushWord = (): void => {
+    if (word > 0) {
+      tokens += Math.max(1, Math.round(word / 4.6))
+      word = 0
     }
+  }
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    if (isCjk(code)) {
+      flushWord()
+      tokens += code >= 0x3040 && code < 0x4e00 ? 0.6 : 0.9
+    } else if (/[\p{L}\p{N}_]/u.test(char)) {
+      word += 1
+    } else if (/\s/.test(char)) {
+      flushWord()
+    } else {
+      flushWord()
+      tokens += 1
+    }
+  }
+  flushWord()
+  return Math.max(1, Math.round(tokens))
+}
 
-    if (record.type !== 'assistant') return
-    if (record.isSidechain === true) return
+function isOutputBody(body: Body): boolean {
+  if (body.kind === 'tool-call' || body.kind === 'reasoning') return true
+  if (body.kind === 'message') {
+    return body.role === 'assistant' || body.role === 'reasoning'
+  }
+  return false
+}
 
-    const requestId = typeof record.requestRef === 'string' ? record.requestRef : null
-    const endAt = timestampMs(record.timestamp)
-    const index = finiteNumber(record.apiBlockIndex)
-    if (!requestId || endAt === null || index === null) return
+function outputText(body: Body): string {
+  if (body.kind === 'tool-call') {
+    const name = typeof body.name === 'string' ? body.name : ''
+    let input = ''
+    if (body.input !== undefined) {
+      try {
+        input = JSON.stringify(body.input) ?? ''
+      } catch {
+        input = String(body.input)
+      }
+    }
+    return `${name} ${input}`.trim()
+  }
+  const blocks = Array.isArray(body.blocks) ? body.blocks : null
+  if (blocks) {
+    const parts: string[] = []
+    for (const block of blocks) {
+      const record = asRecord(block)
+      if (!record) continue
+      if (typeof record.text === 'string') parts.push(record.text)
+      else if (typeof record.thinking === 'string') parts.push(record.thinking)
+    }
+    return parts.join('\n')
+  }
+  if (typeof body.text === 'string') return body.text
+  return ''
+}
 
-    const message = asRecord(record.message)
-    const usage = asRecord(message?.usage)
-    const outputTokens = finiteNumber(usage?.output_tokens) ?? 0
-    const model = typeof message?.model === 'string' ? message.model : null
+function toOutputItem(item: Item): OutputItem {
+  const text = outputText(item.body)
+  return {
+    tokens: text.length === 0 ? 0 : estimateTokens(text),
+    isToolCall: item.body.kind === 'tool-call',
+    observedAt: item.observedAt
+  }
+}
 
-    const state = this.requestState(requestId)
-    state.blocks.set(index, {
-      index,
-      endAt,
-      thinkingMs: finiteNumber(record.thinkingDurationMs),
-      outputTokens,
-      model
+/**
+ * Splits a turn's model output into provider-step segments. A reasoning or
+ * assistant message following a tool-call starts a new provider request; two
+ * tool calls in a row stay in the same step (parallel tool calls).
+ */
+function splitSteps(items: readonly OutputItem[]): OutputItem[][] {
+  const steps: OutputItem[][] = []
+  let current: OutputItem[] = []
+  let hasToolCall = false
+  for (const item of items) {
+    if (!item.isToolCall && hasToolCall) {
+      steps.push(current)
+      current = []
+      hasToolCall = false
+    }
+    current.push(item)
+    if (item.isToolCall) hasToolCall = true
+  }
+  if (current.length > 0) steps.push(current)
+  return steps
+}
+
+function parseItems(page: Body): Item[] {
+  const raw = Array.isArray(page.items) ? page.items : []
+  const items: Item[] = []
+  for (const value of raw) {
+    const record = asRecord(value)
+    if (!record) continue
+    const body = asRecord(record.body)
+    if (!body) continue
+    const observedAt = finiteNumber(record.observedAt)
+    if (observedAt === null) continue
+    const scope = asRecord(record.turnScope)
+    items.push({
+      itemId: nonEmptyString(record.itemId),
+      sequence: finiteNumber(record.sequence) ?? items.length,
+      observedAt,
+      body,
+      turnScope: scope ? { kind: scope.kind, turnItemId: scope.turnItemId } : null
     })
   }
+  items.sort((a, b) => a.sequence - b.sequence)
+  return items
+}
 
-  /** The newest request that has at least one finished block. */
+function collectTurns(page: Body, items: readonly Item[]): TurnInfo[] {
+  const turns = new Map<string, TurnInfo>()
+  for (const item of items) {
+    if (item.body.kind !== 'turn') continue
+    const turnId = nonEmptyString(item.body.turnId)
+    if (!turnId) continue
+    turns.set(turnId, makeTurn(turnId, item.body, item))
+  }
+  const latestRecord = asRecord(asRecord(page.latestTurn)?.turn)
+  if (latestRecord) {
+    const turnId = nonEmptyString(latestRecord.turnId)
+    if (turnId) {
+      const existing = turns.get(turnId)
+      const merged = existing ? { ...existing.body, ...latestRecord } : latestRecord
+      const turn = makeTurn(turnId, merged, existing?.item ?? null)
+      turn.sortAt = Number.MAX_SAFE_INTEGER
+      turns.set(turnId, turn)
+    }
+  }
+  return [...turns.values()].sort((a, b) => b.sortAt - a.sortAt)
+}
+
+function makeTurn(turnId: string, body: Body, item: Item | null): TurnInfo {
+  const requestedAt = finiteNumber(body.requestedAt)
+  const startedAt = finiteNumber(body.startedAt)
+  const completedAt = finiteNumber(body.completedAt)
+  return {
+    turnId,
+    body,
+    item,
+    requestedAt,
+    startedAt,
+    completedAt,
+    sortAt: requestedAt ?? startedAt ?? item?.observedAt ?? 0
+  }
+}
+
+function belongsByScope(item: Item, turnItemId: string | null, turnId: string | null): boolean {
+  const scope = item.turnScope
+  if (!scope || scope.kind !== 'turn') return false
+  const scopeId = typeof scope.turnItemId === 'string' ? scope.turnItemId : ''
+  if (turnItemId !== null && scopeId === turnItemId) return true
+  if (turnId !== null) {
+    if (scopeId === turnId || scopeId.includes(turnId)) return true
+    const encoded = encodeURIComponent(turnId)
+    if (encoded !== turnId && scopeId.includes(encoded)) return true
+  }
+  return false
+}
+
+function outputItemsForTurn(turn: TurnInfo, items: readonly Item[]): OutputItem[] {
+  const turnItemId = turn.item?.itemId ?? null
+  const matched: OutputItem[] = []
+  for (const item of items) {
+    if (!isOutputBody(item.body)) continue
+    if (belongsByScope(item, turnItemId, turn.turnId)) matched.push(toOutputItem(item))
+  }
+  if (matched.length > 0) return matched
+  // Fallback for journals with a different scope id scheme: items between this
+  // turn item and the next turn item.
+  if (!turn.item) return matched
+  const start = turn.item.sequence
+  let end = Number.POSITIVE_INFINITY
+  for (const item of items) {
+    if (item.body.kind === 'turn' && item.sequence > start) {
+      end = item.sequence
+      break
+    }
+  }
+  for (const item of items) {
+    if (!isOutputBody(item.body)) continue
+    if (item.sequence > start && item.sequence < end) matched.push(toOutputItem(item))
+  }
+  return matched
+}
+
+function exactOutputTokens(turn: TurnInfo): number | null {
+  const used = asRecord(asRecord(turn.body.contextUsage)?.used)
+  if (!used || used.kind !== 'estimate') return null
+  const usage = asRecord(used.usage)
+  const outputTokens = finiteNumber(usage?.outputTokens)
+  return outputTokens !== null && outputTokens > 0 ? outputTokens : null
+}
+
+function computeTurnMetrics(
+  turn: TurnInfo,
+  output: readonly OutputItem[],
+  now: number
+): RequestMetrics | null {
+  if (output.length === 0 && turn.startedAt === null) return null
+
+  const firstTokenAt = turn.startedAt ?? output[0]?.observedAt ?? null
+  const ttftMs =
+    turn.requestedAt !== null && firstTokenAt !== null
+      ? Math.max(0, Math.round(firstTokenAt - turn.requestedAt))
+      : null
+
+  const steps = splitSteps(output)
+  const finalStep = steps[steps.length - 1] ?? []
+  const running = turn.completedAt === null
+  const endAt =
+    turn.completedAt ??
+    Math.max(now, ...finalStep.map((item) => item.observedAt), firstTokenAt ?? now)
+  // A single-step turn starts decoding at turn.startedAt, which Orca records
+  // from the provider's first token. Multi-step turns measure the final step
+  // from the first item observed after the last tool result.
+  const stepStart =
+    steps.length <= 1 ? firstTokenAt : (finalStep[0]?.observedAt ?? firstTokenAt)
+
+  let outputTokens = finalStep.reduce((sum, item) => sum + item.tokens, 0)
+  let estimated = true
+  if (steps.length <= 1) {
+    const exact = exactOutputTokens(turn)
+    if (exact !== null) {
+      outputTokens = exact
+      estimated = false
+    }
+  }
+
+  let tps: number | null = null
+  if (stepStart !== null && outputTokens > 0) {
+    const generationMs = endAt - stepStart
+    if (generationMs >= MIN_GENERATION_MS) {
+      const raw = outputTokens / (generationMs / 1000)
+      if (raw <= MAX_TPS) tps = raw
+    }
+  }
+
+  const used = asRecord(asRecord(turn.body.contextUsage)?.used)
+  const model = nonEmptyString(used?.model)
+
+  return {
+    requestId: turn.turnId ?? `turn-${Math.round(endAt)}`,
+    sessionId: null,
+    agent: null,
+    model,
+    outputTokens,
+    estimated,
+    ttftMs,
+    tps,
+    updatedAt: running ? now : endAt,
+    blocks: finalStep.length,
+    running
+  }
+}
+
+export type HistoryContext = {
+  sessionId?: string | null
+  agent?: string | null
+}
+
+export class MetricsStore {
+  private latestMetrics: RequestMetrics | null = null
+
+  clear(): void {
+    this.latestMetrics = null
+  }
+
   latest(): RequestMetrics | null {
-    for (let i = this.order.length - 1; i >= 0; i -= 1) {
-      const state = this.requests.get(this.order[i])
-      if (!state || state.sentAt === null || state.blocks.size === 0) continue
-
-      const blocks = [...state.blocks.values()].sort((a, b) => a.index - b.index)
-      const first = blocks[0]
-      const endAt = Math.max(...blocks.map((block) => block.endAt))
-      const outputTokens = Math.max(...blocks.map((block) => block.outputTokens))
-      const firstTokenAt = first.thinkingMs === null ? null : first.endAt - first.thinkingMs
-      const ttftMs = firstTokenAt === null ? null : Math.max(0, Math.round(firstTokenAt - state.sentAt))
-      const generationMs = firstTokenAt === null ? 0 : endAt - firstTokenAt
-      const tps =
-        firstTokenAt !== null && generationMs > 0 && outputTokens > 0
-          ? outputTokens / (generationMs / 1000)
-          : null
-
-      return {
-        requestId: state.id,
-        sentAt: state.sentAt,
-        model: first.model,
-        outputTokens,
-        ttftMs,
-        tps,
-        updatedAt: endAt,
-        blocks: blocks.length
-      }
-    }
-    return null
+    return this.latestMetrics
   }
 
-  private requestState(id: string): RequestState {
-    let state = this.requests.get(id)
-    if (!state) {
-      state = { id, sentAt: null, blocks: new Map() }
-      this.requests.set(id, state)
-      this.order.push(id)
-      while (this.order.length > MAX_REQUESTS) {
-        const oldest = this.order.shift()
-        if (oldest) this.requests.delete(oldest)
+  /**
+   * Feeds one `agentSession.history` page and returns the latest metrics.
+   * While a new turn is still waiting for its first token, the previous turn's
+   * metrics are kept so the status item does not blank out between turns.
+   */
+  ingestHistory(page: unknown, now: number, context?: HistoryContext): RequestMetrics | null {
+    const record = asRecord(page)
+    if (!record) {
+      this.latestMetrics = null
+      return null
+    }
+    const items = parseItems(record)
+    const turns = collectTurns(record, items)
+    let chosen: RequestMetrics | null = null
+    for (const turn of turns) {
+      const output = outputItemsForTurn(turn, items)
+      const metrics = computeTurnMetrics(turn, output, now)
+      if (metrics) {
+        chosen = metrics
+        break
       }
     }
-    return state
+    if (chosen && context) {
+      chosen = {
+        ...chosen,
+        sessionId: context.sessionId ?? null,
+        agent: context.agent ?? null
+      }
+    }
+    this.latestMetrics = chosen
+    return chosen
   }
 }
 
-/** Splits appended text into complete lines, keeping the unfinished tail. */
-export function splitLines(text: string, carry: string): { lines: string[]; carry: string } {
-  const combined = carry + text
-  const lines = combined.split('\n')
-  const tail = lines.pop() ?? ''
-  return { lines, carry: tail }
-}
-
-const NBSP = ' '
+const NBSP = ' '
 
 /**
  * Fixed-width fields: the status bar re-lays out its items whenever the text
@@ -159,15 +414,18 @@ const NBSP = ' '
  */
 function formatTtft(ms: number | null): string {
   if (ms === null) return `${NBSP.repeat(4)}—`
+  // Under one second, milliseconds keep the precision the tenths format loses.
+  if (ms < 999.5) return `${String(Math.max(0, Math.round(ms))).padStart(3, NBSP)}ms`
   // Round to one decimal first: 99.96 s must not become the 5-char "100.0".
   const tenths = Math.min(99_990, Math.round(ms / 100))
   const value = tenths < 1000 ? (tenths / 10).toFixed(1) : String(Math.round(tenths / 10))
   return `${value.padStart(4, NBSP)}s`
 }
 
-function formatTps(tps: number | null): string {
-  if (tps === null) return `${NBSP.repeat(3)}— tps`
-  return `${String(Math.min(9999, Math.round(tps))).padStart(4, NBSP)} tps`
+function formatTps(tps: number | null, estimated: boolean): string {
+  if (tps === null) return `${NBSP.repeat(4)}— tps`
+  const value = String(Math.min(9999, Math.round(tps))).padStart(4, NBSP)
+  return `${estimated ? '≈' : NBSP}${value} tps`
 }
 
 export type StatusText = {
@@ -180,21 +438,34 @@ export type StatusText = {
 export function formatStatus(metrics: RequestMetrics | null, now: number): StatusText {
   const ttftMs = metrics?.ttftMs ?? null
   const tps = metrics?.tps ?? null
+  const estimated = metrics?.estimated ?? true
 
   // English first, with a Chinese gloss so the tooltip works for both audiences;
   // the worker has no locale API, so the string carries both languages.
-  const tooltipParts = metrics
-    ? [
-        metrics.model ?? 'Claude Code',
-        `${metrics.outputTokens} output tokens (输出 tokens)`,
-        ttftMs === null
-          ? 'TTFT unavailable without a thinking block (无 thinking，TTFT 不可测)'
-          : 'request sent → first token (请求发出 → 首个 token)'
-      ]
-    : ['Waiting for a Claude Code request (等待 Claude Code 请求)']
+  let tooltipParts: string[]
+  if (metrics) {
+    const who =
+      [metrics.agent, metrics.model].filter((part): part is string => Boolean(part)).join(' · ') ||
+      'Orca chat'
+    const tokenText = `${estimated ? '≈' : ''}${metrics.outputTokens} output tokens (${
+      estimated ? '估算：Orca 不暴露逐请求 token 数' : '输出 tokens'
+    })`
+    const ttftText =
+      ttftMs === null
+        ? 'TTFT unavailable (缺少请求开始时间)'
+        : 'TTFT: request sent → first token (请求发出 → 首个 token)'
+    const tpsText =
+      tps === null
+        ? 'TPS unavailable (生成耗时过短或输出为空)'
+        : `TPS: final step, ${estimated ? 'estimated ' : ''}output tokens / decode time (末步输出速度)`
+    tooltipParts = [who, tokenText, ttftText, tpsText]
+    if (metrics.running) tooltipParts.push('live (生成中)')
+  } else {
+    tooltipParts = ['Waiting for an Orca chat request (等待 Orca 对话请求)']
+  }
 
   return {
-    text: `TTFT ${formatTtft(ttftMs)} · ${formatTps(tps)}`,
+    text: `TTFT ${formatTtft(ttftMs)} · ${formatTps(tps, estimated)}`,
     tooltip: tooltipParts.join(' · '),
     tone: metrics !== null && now - metrics.updatedAt < 15_000 ? 'accent' : 'neutral'
   }

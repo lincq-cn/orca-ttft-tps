@@ -1,159 +1,569 @@
-// Runs the pure transcript parser over synthetic Claude Code entries.
+// Tests the Orca-native metrics derivation, runtime metadata discovery and
+// the worker's runtime RPC loop against a synthetic Orca journal.
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { MetricsStore, formatStatus, splitLines } from './metrics'
-import { pickAgentSession, hostIsRemote } from './worker'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { MetricsStore, estimateTokens, formatStatus } from './metrics'
+import type { RequestMetrics } from './metrics'
+import activate, {
+  RuntimeClient,
+  deactivate,
+  parseAgentList,
+  parseRuntimeMetadata,
+  pickChatSession,
+  runtimeMetadataCandidates,
+  selectLocalTransport,
+  sendRuntimeRequest
+} from './worker'
 
-function apiRequest(id: string, timestamp: string): unknown {
-  return { type: 'api-request', id, timestamp }
+type Scope = { kind: string; turnItemId?: string }
+
+function item(
+  sequence: number,
+  observedAt: number,
+  body: Record<string, unknown>,
+  scope: Scope = { kind: 'thread' },
+  itemId = `item-${sequence}`
+): Record<string, unknown> {
+  return { itemId, sequence, observedAt, revision: 1, body, turnScope: scope }
 }
 
-function assistant(
-  requestRef: string,
-  index: number,
-  timestamp: string,
-  thinkingDurationMs: number | null,
-  outputTokens: number
-): unknown {
+function turnItem(
+  sequence: number,
+  turnId: string,
+  requestedAt: number,
+  startedAt: number | undefined,
+  completedAt: number | undefined,
+  extra: Record<string, unknown> = {}
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    kind: 'turn',
+    turnId,
+    requestedAt,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...extra
+  }
+  return item(sequence, startedAt ?? requestedAt, body, { kind: 'thread' }, `turn-item-${turnId}`)
+}
+
+function outputItem(
+  sequence: number,
+  observedAt: number,
+  body: Record<string, unknown>,
+  turnItemId: string
+): Record<string, unknown> {
+  return item(sequence, observedAt, body, { kind: 'turn', turnItemId }, `out-${sequence}`)
+}
+
+function message(role: 'assistant' | 'reasoning' | 'user', text: string): Record<string, unknown> {
+  return { kind: 'message', role, blocks: [{ type: 'text', text }] }
+}
+
+function toolCall(name: string, input: unknown): Record<string, unknown> {
+  return { kind: 'tool-call', name, input, state: 'done' }
+}
+
+function page(items: unknown[], latestTurn?: Record<string, unknown>): Record<string, unknown> {
   return {
-    type: 'assistant',
-    requestRef,
-    apiBlockIndex: index,
-    timestamp,
-    thinkingDurationMs,
-    message: { model: 'claude-test', usage: { output_tokens: outputTokens } }
+    sessionId: 'session-1',
+    items,
+    ...(latestTurn ? { latestTurn: { turn: latestTurn } } : {})
   }
 }
 
-test('derives TTFT and tokens/s when the first block is thinking', () => {
-  const store = new MetricsStore()
-  store.ingest(apiRequest('req-1', '2026-12-03T15:16:10.427Z'))
-  store.ingest(assistant('req-1', 0, '2026-12-03T15:16:17.141Z', 4302, 659))
-  store.ingest(assistant('req-1', 1, '2026-12-03T15:16:17.518Z', null, 659))
-
-  const metrics = store.latest()
-  assert.ok(metrics)
-  assert.equal(metrics.ttftMs, 2412)
-  assert.equal(Math.round(metrics.tps ?? 0), 141)
-  assert.equal(metrics.outputTokens, 659)
-  assert.equal(metrics.blocks, 2)
-})
-
-test('leaves TTFT empty when the response has no thinking block', () => {
-  const store = new MetricsStore()
-  store.ingest(apiRequest('req-2', '2026-12-03T15:16:14.007Z'))
-  store.ingest(assistant('req-2', 0, '2026-12-03T15:16:16.685Z', null, 246))
-
-  const metrics = store.latest()
-  assert.ok(metrics)
-  assert.equal(metrics.ttftMs, null)
-  assert.equal(metrics.tps, null)
-})
-
-test('keeps an unfinished line for the next read', () => {
-  const first = splitLines('{"a":1}\n{"b":', '')
-  assert.deepEqual(first.lines, ['{"a":1}'])
-  assert.equal(first.carry, '{"b":')
-
-  const second = splitLines('2}\n', first.carry)
-  assert.deepEqual(second.lines, ['{"b":2}'])
-  assert.equal(second.carry, '')
-})
-
-test('formats the status bar label', () => {
-  const status = formatStatus(
-    {
-      requestId: 'req-1',
-      sentAt: 0,
-      model: 'claude-test',
-      outputTokens: 659,
-      ttftMs: 2412,
-      tps: 140.8,
-      updatedAt: Date.now(),
-      blocks: 2
-    },
-    Date.now()
-  )
-  assert.equal(status.text, 'TTFT  2.4s ·  141 tps')
-  assert.equal(
-    status.tooltip,
-    'claude-test · 659 output tokens (输出 tokens) · request sent → first token (请求发出 → 首个 token)'
-  )
-  assert.equal(status.tone, 'accent')
-})
-
-test('follows the busy agent in the focused workspace', async () => {
-  assert.equal(
-    await pickAgentSession([
-      { state: 'done', stateStartedAt: 300, sessionId: 'old' },
-      { state: 'working', stateStartedAt: 100, sessionId: 'busy' },
-      { state: 'waiting', stateStartedAt: 200, sessionId: 'waiting' },
-      { state: 'working', stateStartedAt: 50, sessionId: null }
-    ]),
-    'busy'
-  )
-  assert.equal(await pickAgentSession([{ state: 'done', stateStartedAt: 1, sessionId: null }]), null)
-})
-
-test('prefers a session whose transcript already exists', async () => {
-  // The busy terminal just opened and has no transcript yet; the waiting one has one.
-  const lookup = async (sessionId: string) => (sessionId === 'waiting' ? '/tmp/x.jsonl' : null)
-  assert.equal(
-    await pickAgentSession(
-      [
-        { state: 'working', stateStartedAt: 100, sessionId: 'busy' },
-        { state: 'waiting', stateStartedAt: 200, sessionId: 'waiting' }
-      ],
-      lookup
-    ),
-    'waiting'
-  )
-})
-
-test('hides the status item for a workspace on another host', () => {
-  const rows = [
-    { id: 'a::/Users/me', name: 'main', branch: 'main', hostId: 'local' },
-    { id: 'b::/root', name: 'root', branch: 'master', hostId: 'runtime:abc' },
-    { id: 'folder:1', name: '破壁', branch: null, hostId: 'ssh:host' }
-  ]
-  // Same id as the focused context.
-  assert.equal(hostIsRemote(rows, 'b::/root', 'root', 'master'), true)
-  assert.equal(hostIsRemote(rows, 'a::/Users/me', 'main', 'main'), false)
-  // The context may name a worktree by identity; name + branch still match it.
-  assert.equal(hostIsRemote(rows, 'identity:wt2:runtime:abc', 'root', 'master'), true)
-  // Unknown workspace: keep the current behaviour instead of hiding.
-  assert.equal(hostIsRemote(rows, 'missing', 'nope', 'x'), false)
-  // A name shared by a local and a remote workspace is not enough to hide.
-  assert.equal(
-    hostIsRemote(
-      [
-        { id: 'l', name: 'dup', branch: 'main', hostId: 'local' },
-        { id: 'r', name: 'dup', branch: 'main', hostId: 'runtime:x' }
-      ],
-      'identity:z',
-      'dup',
-      'main'
-    ),
-    false
-  )
-})
-
-test('keeps the status bar width constant as values change', () => {
-  const now = Date.now()
-  const base = {
-    requestId: 'req',
-    sentAt: 0,
-    model: null,
-    outputTokens: 0,
-    updatedAt: now,
-    blocks: 1
+function baseMetrics(overrides: Partial<RequestMetrics> = {}): RequestMetrics {
+  return {
+    requestId: 'req-1',
+    sessionId: 'session-1',
+    agent: 'claude',
+    model: 'test-model',
+    outputTokens: 100,
+    estimated: true,
+    ttftMs: 1500,
+    tps: 100,
+    updatedAt: 10_000,
+    blocks: 1,
+    running: false,
+    ...overrides
   }
-  const texts = [
-    formatStatus(null, now).text,
-    formatStatus({ ...base, ttftMs: 412, tps: 9.2 }, now).text,
-    formatStatus({ ...base, ttftMs: 2412, tps: 158 }, now).text,
-    formatStatus({ ...base, ttftMs: 15800, tps: 1204 }, now).text,
-    formatStatus({ ...base, ttftMs: 99_960, tps: 9999 }, now).text,
-    formatStatus({ ...base, ttftMs: null, tps: null }, now).text
-  ]
-  for (const text of texts) assert.equal(text.length, 21)
+}
+
+function testEndpoint(): string {
+  const name = `ttft-tps-test-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  return process.platform === 'win32' ? `\\\\.\\pipe\\${name}` : join(tmpdir(), `${name}.sock`)
+}
+
+type FakeRuntime = {
+  endpoint: string
+  requests: Record<string, unknown>[]
+  close(): Promise<void>
+}
+
+async function startFakeRuntime(
+  handler: (request: Record<string, unknown>) => unknown
+): Promise<FakeRuntime> {
+  const endpoint = testEndpoint()
+  const requests: Record<string, unknown>[] = []
+  const server = createServer((socket) => {
+    let buffer = ''
+    socket.on('data', (chunk: unknown) => {
+      buffer +=
+        typeof chunk === 'string'
+          ? chunk
+          : chunk instanceof Uint8Array
+            ? new TextDecoder().decode(chunk)
+            : String(chunk)
+      let newline = buffer.indexOf('\n')
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim()
+        buffer = buffer.slice(newline + 1)
+        newline = buffer.indexOf('\n')
+        if (!line) continue
+        let request: Record<string, unknown>
+        try {
+          request = JSON.parse(line) as Record<string, unknown>
+        } catch {
+          continue
+        }
+        requests.push(request)
+        const reply = handler(request)
+        if (reply !== undefined) {
+          socket.write(`${JSON.stringify({ id: request.id, ok: true, result: reply })}\n`)
+        }
+      }
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.on('error', reject)
+    server.listen(endpoint, () => resolve())
+  })
+  return {
+    endpoint,
+    requests,
+    close: async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      if (process.platform !== 'win32') await rm(endpoint, { force: true })
+    }
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('waitFor timed out')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+test('derives TTFT and estimated TPS from a single-step Orca turn', () => {
+  const turnId = 'turn-1'
+  const scopeId = `turn-item-${turnId}`
+  const reasoning = 'Let me think about this problem carefully.'
+  const answer = 'Hello world, this is a test answer with some words.'
+  const store = new MetricsStore()
+  const metrics = store.ingestHistory(
+    page([
+      item(0, 900, message('user', 'hello'), { kind: 'thread' }, 'user-1'),
+      turnItem(1, turnId, 1000, 1300, 2500),
+      outputItem(2, 1300, message('reasoning', reasoning), scopeId),
+      outputItem(3, 1500, message('assistant', answer), scopeId)
+    ]),
+    3000
+  )
+  assert.ok(metrics)
+  const expectedTokens = estimateTokens(reasoning) + estimateTokens(answer)
+  assert.equal(metrics.requestId, turnId)
+  assert.equal(metrics.ttftMs, 300)
+  assert.equal(metrics.outputTokens, expectedTokens)
+  assert.equal(metrics.estimated, true)
+  assert.equal(metrics.blocks, 2)
+  assert.equal(metrics.running, false)
+  assert.equal(metrics.updatedAt, 2500)
+  assert.equal(metrics.tps, expectedTokens / 1.2)
+  const status = formatStatus(metrics, 3000)
+  assert.equal(status.tone, 'accent')
+  assert.equal(status.text.startsWith('TTFT 300ms · ≈'), true)
+  assert.match(status.tooltip, /估算/)
+})
+
+test('measures only the final provider step of a tool-loop turn', () => {
+  const turnId = 'turn-2'
+  const scopeId = `turn-item-${turnId}`
+  const firstThought = 'Need to inspect the file.'
+  const finalThought = 'The file contains the answer.'
+  const finalAnswer = 'The answer is 42.'
+  const store = new MetricsStore()
+  const metrics = store.ingestHistory(
+    page([
+      item(0, 900, message('user', 'what is the answer?'), { kind: 'thread' }, 'user-1'),
+      turnItem(1, turnId, 1000, 1200, 5000),
+      outputItem(2, 1200, message('reasoning', firstThought), scopeId),
+      outputItem(3, 1400, toolCall('read', { path: 'a.ts' }), scopeId),
+      outputItem(4, 3000, message('reasoning', finalThought), scopeId),
+      outputItem(5, 3300, message('assistant', finalAnswer), scopeId),
+      item(6, 3400, { kind: 'status', text: 'done' }, { kind: 'turn', turnItemId: scopeId }, 'status-1')
+    ]),
+    6000
+  )
+  assert.ok(metrics)
+  const finalTokens = estimateTokens(finalThought) + estimateTokens(finalAnswer)
+  assert.equal(metrics.ttftMs, 200)
+  assert.equal(metrics.outputTokens, finalTokens)
+  assert.equal(metrics.blocks, 2)
+  assert.equal(metrics.tps, finalTokens / 2)
+})
+
+test('reports live TPS while the final step is still streaming', () => {
+  const turnId = 'turn-3'
+  const scopeId = `turn-item-${turnId}`
+  const store = new MetricsStore()
+  const metrics = store.ingestHistory(
+    page([
+      turnItem(1, turnId, 1000, 1500, undefined),
+      outputItem(2, 1800, message('assistant', 'partial'), scopeId)
+    ]),
+    2300
+  )
+  assert.ok(metrics)
+  const tokens = estimateTokens('partial')
+  assert.equal(metrics.ttftMs, 500)
+  assert.equal(metrics.running, true)
+  assert.equal(metrics.updatedAt, 2300)
+  assert.equal(metrics.tps, tokens / 0.8)
+})
+
+test('keeps the previous turn visible while a new turn waits for its first token', () => {
+  const store = new MetricsStore()
+  const metrics = store.ingestHistory(
+    page(
+      [
+        turnItem(1, 'turn-a', 100, 200, 900),
+        outputItem(2, 300, message('assistant', 'done'), 'turn-item-turn-a'),
+        turnItem(3, 'turn-b', 1000, undefined, undefined)
+      ],
+      {
+        kind: 'turn',
+        turnId: 'turn-b',
+        requestedAt: 1000
+      }
+    ),
+    1200
+  )
+  assert.ok(metrics)
+  assert.equal(metrics.requestId, 'turn-a')
+  assert.equal(metrics.ttftMs, 100)
+})
+
+test('uses exact output tokens when Orca exposes an estimate usage record', () => {
+  const turnId = 'turn-4'
+  const scopeId = `turn-item-${turnId}`
+  const store = new MetricsStore()
+  const metrics = store.ingestHistory(
+    page([
+      turnItem(1, turnId, 1000, 1100, 2100, {
+        contextUsage: {
+          used: { kind: 'estimate', usage: { outputTokens: 500 }, capturedAt: 2100 }
+        }
+      }),
+      outputItem(2, 1200, message('assistant', 'hi'), scopeId)
+    ]),
+    3000
+  )
+  assert.ok(metrics)
+  assert.equal(metrics.outputTokens, 500)
+  assert.equal(metrics.estimated, false)
+  assert.equal(metrics.ttftMs, 100)
+  assert.equal(metrics.tps, 500)
+  const status = formatStatus(metrics, 3000)
+  assert.equal(status.text.includes('≈'), false)
+  assert.match(status.text, / 500 tps/)
+  assert.match(status.tooltip, /输出 tokens/)
+})
+
+test('suppresses TPS for too-short or impossibly fast generations but keeps TTFT', () => {
+  const store = new MetricsStore()
+  const tooFast = store.ingestHistory(
+    page([
+      turnItem(1, 'turn-fast', 1000, 2000, 2100, {
+        contextUsage: {
+          used: { kind: 'estimate', usage: { outputTokens: 5000 }, capturedAt: 2100 }
+        }
+      }),
+      outputItem(2, 2000, message('assistant', 'x'), 'turn-item-turn-fast')
+    ]),
+    3000
+  )
+  assert.ok(tooFast)
+  assert.equal(tooFast.ttftMs, 1000)
+  assert.equal(tooFast.tps, null)
+
+  const tooShort = store.ingestHistory(
+    page([
+      turnItem(1, 'turn-short', 1000, 2000, 2050),
+      outputItem(2, 2000, message('assistant', 'short'), 'turn-item-turn-short')
+    ]),
+    3000
+  )
+  assert.ok(tooShort)
+  assert.equal(tooShort.ttftMs, 1000)
+  assert.equal(tooShort.tps, null)
+})
+
+test('falls back to sequence range when turn scope ids use another scheme', () => {
+  const store = new MetricsStore()
+  const metrics = store.ingestHistory(
+    page([
+      item(
+        2,
+        1100,
+        {
+          kind: 'turn',
+          turnId: 'turn-fallback',
+          requestedAt: 1000,
+          startedAt: 1100,
+          completedAt: 1600
+        },
+        { kind: 'thread' },
+        'opaque-turn-item'
+      ),
+      item(3, 1100, message('assistant', 'fallback works'), { kind: 'turn', turnItemId: 'opaque-scope' }),
+      item(4, 1200, message('assistant', 'still same turn'), { kind: 'turn', turnItemId: 'opaque-scope' }),
+      item(
+        10,
+        5000,
+        { kind: 'turn', turnId: 'turn-next', requestedAt: 5000 },
+        { kind: 'thread' },
+        'opaque-next-turn'
+      )
+    ]),
+    6000
+  )
+  assert.ok(metrics)
+  assert.equal(metrics.requestId, 'turn-fallback')
+  assert.equal(metrics.ttftMs, 100)
+  assert.equal(metrics.outputTokens, estimateTokens('fallback works') + estimateTokens('still same turn'))
+})
+
+test('formats fixed-width TTFT and TPS fields without rounding overflow', () => {
+  const accent = formatStatus(baseMetrics({ ttftMs: 999.4, tps: 451.4, estimated: true }), 10_000)
+  assert.equal(accent.text, 'TTFT 999ms · ≈ 451 tps')
+  const boundary = formatStatus(baseMetrics({ ttftMs: 999.5, tps: 9999.6, estimated: false }), 10_000)
+  assert.equal(boundary.text, 'TTFT  1.0s ·  9999 tps')
+  const long = formatStatus(baseMetrics({ ttftMs: 12_345, tps: 1.4, estimated: true }), 10_000)
+  assert.equal(long.text, 'TTFT 12.3s · ≈   1 tps')
+  const missing = formatStatus(baseMetrics({ ttftMs: null, tps: null, estimated: true }), 10_000)
+  assert.equal(missing.text, 'TTFT     — ·     — tps')
+  assert.equal(formatStatus(baseMetrics(), 25_000).tone, 'neutral')
+  assert.equal(formatStatus(baseMetrics(), 24_999).tone, 'accent')
+})
+
+test('estimates tokens for Latin text and CJK', () => {
+  assert.equal(estimateTokens(''), 0)
+  assert.equal(estimateTokens('hello world'), 2)
+  assert.equal(estimateTokens('你好世界'), 4)
+  assert.equal(estimateTokens('a, b'), 3)
+})
+
+test('parses runtime metadata and selects local transports on every platform', () => {
+  const metadata = parseRuntimeMetadata(
+    JSON.stringify({
+      authToken: 'secret',
+      transports: [
+        { kind: 'websocket', endpoint: 'ws://127.0.0.1:6768' },
+        { kind: 'unix', endpoint: '/tmp/orca.sock' }
+      ]
+    })
+  )
+  assert.ok(metadata)
+  assert.equal(selectLocalTransport(metadata)?.endpoint, '/tmp/orca.sock')
+
+  const windows = parseRuntimeMetadata(
+    JSON.stringify({
+      authToken: 'secret',
+      transports: [{ kind: 'named-pipe', endpoint: '\\\\.\\pipe\\orca-123' }]
+    })
+  )
+  assert.ok(windows)
+  assert.equal(selectLocalTransport(windows)?.kind, 'named-pipe')
+
+  const legacy = parseRuntimeMetadata(
+    JSON.stringify({ authToken: 'secret', transport: { kind: 'unix', endpoint: '/tmp/legacy.sock' } })
+  )
+  assert.ok(legacy)
+  assert.equal(selectLocalTransport(legacy)?.endpoint, '/tmp/legacy.sock')
+
+  assert.equal(parseRuntimeMetadata('not json'), null)
+  assert.equal(parseRuntimeMetadata(JSON.stringify({ transports: [] })), null)
+})
+
+test('finds orca-runtime.json on macOS, Windows and Linux', () => {
+  assert.deepEqual(runtimeMetadataCandidates('darwin', {}, '/Users/test'), [
+    join('/Users/test', 'Library', 'Application Support', 'orca', 'orca-runtime.json'),
+    join('/Users/test', 'Library', 'Application Support', 'Orca', 'orca-runtime.json')
+  ])
+  assert.deepEqual(runtimeMetadataCandidates('win32', { APPDATA: 'C:/Users/test/AppData/Roaming' }, 'C:/Users/test'), [
+    join('C:/Users/test/AppData/Roaming', 'Orca', 'orca-runtime.json'),
+    join('C:/Users/test/AppData/Roaming', 'orca', 'orca-runtime.json')
+  ])
+  assert.deepEqual(runtimeMetadataCandidates('linux', { XDG_CONFIG_HOME: '/home/test/.config' }, '/home/test'), [
+    join('/home/test/.config', 'orca', 'orca-runtime.json'),
+    join('/home/test/.config', 'Orca', 'orca-runtime.json')
+  ])
+  assert.deepEqual(
+    runtimeMetadataCandidates('darwin', { ORCA_USER_DATA_PATH: '/custom/orca' }, '/Users/test'),
+    [join('/custom/orca', 'orca-runtime.json')]
+  )
+})
+
+test('picks the newest working chat session and ignores terminal sessions', () => {
+  const agents = parseAgentList({
+    agents: [
+      { id: 'term-1', kind: 'terminal', agent: 'claude', state: 'working', updatedAt: 900 },
+      { id: 'chat-old', kind: 'chat', agent: 'claude', state: 'working', updatedAt: 100 },
+      { id: 'chat-new', kind: 'chat', agent: 'codex', state: 'working', updatedAt: 500 },
+      { id: 'chat-done', kind: 'chat', agent: 'claude', state: 'done', updatedAt: 800 }
+    ]
+  })
+  assert.equal(pickChatSession(agents, null)?.id, 'chat-new')
+  // Keep the followed session when another working chat is only marginally newer.
+  assert.equal(pickChatSession(agents, 'chat-old')?.id, 'chat-old')
+  assert.equal(
+    pickChatSession(
+      parseAgentList({
+        agents: [
+          { id: 'chat-old', kind: 'chat', state: 'working', updatedAt: 100 },
+          { id: 'chat-new', kind: 'chat', state: 'working', updatedAt: 2000 }
+        ]
+      }),
+      'chat-old'
+    )?.id,
+    'chat-new'
+  )
+  assert.equal(
+    pickChatSession(
+      parseAgentList({
+        agents: [
+          { id: 'chat-a', kind: 'chat', state: 'done', updatedAt: 100 },
+          { id: 'chat-b', kind: 'chat', state: 'done', updatedAt: 800 }
+        ]
+      }),
+      'chat-a'
+    )?.id,
+    'chat-b'
+  )
+  assert.equal(pickChatSession(parseAgentList({ agents: [{ id: 'term-1', kind: 'terminal', state: 'working' }] }), null), null)
+})
+
+test('speaks Orca runtime RPC over a local socket with string ids', async () => {
+  const runtime = await startFakeRuntime((request) => {
+    if (request.method === 'status.get') return { pong: request.params }
+    return undefined
+  })
+  try {
+    const response = await sendRuntimeRequest(runtime.endpoint, 'token-1', 'status.get', { a: 1 }, 2000)
+    assert.equal(response.ok, true)
+    assert.deepEqual(response.result, { pong: { a: 1 } })
+    assert.equal(runtime.requests.length, 1)
+    assert.equal(runtime.requests[0].method, 'status.get')
+    assert.equal(typeof runtime.requests[0].id, 'string')
+    assert.equal(runtime.requests[0].authToken, 'token-1')
+  } finally {
+    await runtime.close()
+  }
+})
+
+test('RuntimeClient reads runtime metadata and calls agent.list', async () => {
+  const runtime = await startFakeRuntime((request) => {
+    if (request.method === 'agent.list') {
+      return { agents: [{ id: 'chat-1', kind: 'chat', agent: 'claude', state: 'working', updatedAt: 1 }] }
+    }
+    return undefined
+  })
+  const dir = await mkdtemp(join(tmpdir(), 'ttft-tps-meta-'))
+  try {
+    await writeFile(
+      join(dir, 'orca-runtime.json'),
+      JSON.stringify({
+        authToken: 'meta-token',
+        transports: [{ kind: 'unix', endpoint: runtime.endpoint }]
+      })
+    )
+    const client = new RuntimeClient(() => [join(dir, 'orca-runtime.json')])
+    const response = await client.call('agent.list', {}, 2000)
+    assert.equal(response.ok, true)
+    assert.equal(runtime.requests[0].authToken, 'meta-token')
+    const agents = parseAgentList(response.result)
+    assert.equal(agents.length, 1)
+    assert.equal(agents[0].id, 'chat-1')
+  } finally {
+    await runtime.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('worker activates against ORCA_USER_DATA_PATH and publishes status', async () => {
+  const historyPage = page([
+    turnItem(1, 'turn-live', 1000, 1200, 2200),
+    outputItem(2, 1200, message('reasoning', 'thinking about it'), 'turn-item-turn-live'),
+    outputItem(3, 1500, message('assistant', 'a finished answer'), 'turn-item-turn-live')
+  ])
+  const runtime = await startFakeRuntime((request) => {
+    if (request.method === 'agent.list') {
+      return {
+        agents: [{ id: 'chat-live', kind: 'chat', agent: 'claude', state: 'working', updatedAt: 1, title: 'live' }]
+      }
+    }
+    if (request.method === 'agentSession.history') return { page: historyPage }
+    return undefined
+  })
+  const dir = await mkdtemp(join(tmpdir(), 'ttft-tps-env-'))
+  const previous = process.env.ORCA_USER_DATA_PATH
+  const updates: Record<string, unknown>[] = []
+  const logs: string[] = []
+  const fakeOrca = {
+    events: { on: () => {} },
+    host: {
+      call: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'statusBar.update') {
+          updates.push(params)
+          return {}
+        }
+        throw new Error(`unexpected host method ${method}`)
+      }
+    },
+    log: (message: string) => {
+      logs.push(message)
+    }
+  } as unknown as OrcaWorkerApi
+  try {
+    await writeFile(
+      join(dir, 'orca-runtime.json'),
+      JSON.stringify({
+        authToken: 'env-token',
+        transports: [{ kind: 'unix', endpoint: runtime.endpoint }]
+      })
+    )
+    process.env.ORCA_USER_DATA_PATH = dir
+    activate(fakeOrca)
+    await waitFor(() => updates.length > 0)
+    const first = updates[0]
+    assert.equal(first.id, 'ttft-tps')
+    assert.equal(typeof first.text, 'string')
+    assert.match(String(first.text), /^TTFT 200ms · ≈/)
+    assert.equal(first.visible, true)
+    assert.equal(runtime.requests.some((request) => request.method === 'agentSession.history'), true)
+    const historyRequest = runtime.requests.find((request) => request.method === 'agentSession.history')
+    assert.deepEqual(historyRequest?.params, { sessionId: 'chat-live', direction: 'tail', limit: 80 })
+    deactivate()
+  } finally {
+    deactivate()
+    if (previous === undefined) delete process.env.ORCA_USER_DATA_PATH
+    else process.env.ORCA_USER_DATA_PATH = previous
+    await runtime.close()
+    await rm(dir, { recursive: true, force: true })
+  }
 })
