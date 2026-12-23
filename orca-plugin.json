@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "ttft-tps",
   "name": "TTFT / TPS",
-  "version": "0.3.1",
-  "description": "Shows the latest Orca chat request's time to first token and output speed in Orca's status bar. Works for any agent or model in Orca chat, on macOS, Windows and Linux, with no proxy or external tools. 在 Orca 状态栏显示最近一次 Orca 对话请求的首字延迟与输出速度；适用于 Orca 对话里的任意 agent 与模型，支持 macOS、Windows、Linux，不依赖代理或外部工具。",
+  "version": "0.4.0",
+  "description": "Shows the latest Orca chat or Claude Code terminal request's time to first token and output speed in Orca's status bar. Works for any agent or model in Orca chat plus Claude Code in Orca terminals, on macOS, Windows and Linux, with no proxy or external tools. 在 Orca 状态栏显示最近一次 Orca 对话或 Claude Code 终端请求的首字延迟与输出速度；适用于 Orca 对话里的任意 agent 与模型以及 Orca 终端中的 Claude Code，支持 macOS、Windows、Linux，不依赖代理或外部工具。",
   "author": {
     "name": "林垂铨",
     "url": "https://www.lincq.cn"
@@ -53,7 +53,7 @@
         "text": "TTFT —",
         "icon": "gauge",
         "tone": "neutral",
-        "tooltip": "Latest Orca chat request: time to first token and output speed. 最近一次 Orca 对话请求的首字延迟与输出速度。"
+        "tooltip": "Latest Orca chat or Claude Code terminal request: time to first token and output speed. 最近一次 Orca 对话或 Claude Code 终端请求的首字延迟与输出速度。"
       }
     ]
   }

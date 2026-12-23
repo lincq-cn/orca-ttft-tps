@@ -12,6 +12,9 @@
  * Metrics are computed for the final model step of the latest turn:
  * - TTFT = turn.startedAt - turn.requestedAt
  * - TPS  = estimated output tokens of the final step / (turn end - final step first token)
+ *
+ * Terminal-pane Claude Code sessions use the same RequestMetrics shape but
+ * derive it from Claude Code's transcript instead (see claude-transcript.ts).
  */
 
 export type RequestMetrics = {
@@ -21,6 +24,12 @@ export type RequestMetrics = {
   model: string | null
   outputTokens: number
   estimated: boolean
+  /** Overrides `estimated` for the token count wording (terminal transcripts use exact usage). */
+  tokensEstimated?: boolean
+  /** Overrides `estimated` for the `≈` speed marker. */
+  tpsEstimated?: boolean
+  /** Where the metrics came from; omitted means `chat`. */
+  source?: 'chat' | 'terminal'
   ttftMs: number | null
   tps: number | null
   updatedAt: number
@@ -451,6 +460,9 @@ export function formatStatus(metrics: RequestMetrics | null, now: number): Statu
   const ttftMs = metrics?.ttftMs ?? null
   const tps = metrics?.tps ?? null
   const estimated = metrics?.estimated ?? true
+  const source = metrics?.source ?? 'chat'
+  const tokensEstimated = metrics?.tokensEstimated ?? estimated
+  const tpsEstimated = metrics?.tpsEstimated ?? estimated
 
   // English first, with a Chinese gloss so the tooltip works for both audiences;
   // the worker has no locale API, so the string carries both languages.
@@ -458,26 +470,37 @@ export function formatStatus(metrics: RequestMetrics | null, now: number): Statu
   if (metrics) {
     const who =
       [metrics.agent, metrics.model].filter((part): part is string => Boolean(part)).join(' · ') ||
-      'Orca chat'
-    const tokenText = `${estimated ? '≈' : ''}${metrics.outputTokens} output tokens (${
-      estimated ? '估算：Orca 不暴露逐请求 token 数' : '输出 tokens'
-    })`
+      (source === 'terminal' ? 'Orca terminal' : 'Orca chat')
+    const tokenNote = tokensEstimated
+      ? source === 'terminal'
+        ? '估算：transcript 缺少 usage'
+        : '估算：Orca 不暴露逐请求 token 数'
+      : source === 'terminal'
+        ? '来自 Claude Code 记录'
+        : '输出 tokens'
+    const tokenText = `${tokensEstimated ? '≈' : ''}${metrics.outputTokens} output tokens (${tokenNote})`
     const ttftText =
       ttftMs === null
-        ? 'TTFT unavailable (缺少请求开始时间)'
+        ? source === 'terminal'
+          ? 'TTFT unavailable (首个响应块没有 thinking 耗时)'
+          : 'TTFT unavailable (缺少请求开始时间)'
         : 'TTFT: request sent → first token (请求发出 → 首个 token)'
     const tpsText =
       tps === null
         ? 'TPS unavailable (生成耗时过短或输出为空)'
-        : `TPS: final step, ${estimated ? 'estimated ' : ''}output tokens / decode time (末步输出速度)`
+        : source === 'terminal'
+          ? tpsEstimated
+            ? 'TPS: output tokens / request→last block (近似，含首字等待)'
+            : 'TPS: output tokens / decode time (输出 tokens / 解码耗时)'
+          : `TPS: final step, ${estimated ? 'estimated ' : ''}output tokens / decode time (末步输出速度)`
     tooltipParts = [who, tokenText, ttftText, tpsText]
     if (metrics.running) tooltipParts.push('live (生成中)')
   } else {
-    tooltipParts = ['Waiting for an Orca chat request (等待 Orca 对话请求)']
+    tooltipParts = ['Waiting for an Orca chat or terminal agent request (等待 Orca 对话或终端 Agent 请求)']
   }
 
   return {
-    text: `TTFT ${formatTtft(ttftMs)} · ${formatTps(tps, estimated)}`,
+    text: `TTFT ${formatTtft(ttftMs)} · ${formatTps(tps, tpsEstimated)}`,
     tooltip: tooltipParts.join(' · '),
     tone: metrics !== null && now - metrics.updatedAt < 15_000 ? 'accent' : 'neutral'
   }

@@ -1,11 +1,12 @@
 // Tests the Orca-native metrics derivation, runtime metadata discovery and
 // the worker's runtime RPC loop against a synthetic Orca journal.
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { ClaudeTranscriptParser } from './claude-transcript'
 import {
   ChatSessionLocator,
   clampStatusBarText,
@@ -14,15 +15,18 @@ import {
 } from './compat'
 import { MetricsStore, estimateTokens, formatStatus } from './metrics'
 import type { RequestMetrics } from './metrics'
+import { ClaudeTranscriptSource, TranscriptTail, parseHostAgents } from './terminal'
 import activate, {
   RuntimeClient,
   deactivate,
   parseAgentList,
   parseRuntimeMetadata,
+  pickAgentSession,
   pickChatSession,
   runtimeMetadataCandidates,
   selectLocalTransport,
-  sendRuntimeRequest
+  sendRuntimeRequest,
+  sessionKey
 } from './worker'
 
 type Scope = { kind: string; turnItemId?: string }
@@ -699,6 +703,7 @@ test('worker activates against ORCA_USER_DATA_PATH and publishes status', async 
           updates.push(params)
           return {}
         }
+        if (method === 'agents.list') return { agents: [] }
         throw new Error(`unexpected host method ${method}`)
       }
     },
@@ -776,6 +781,7 @@ test('worker falls back to session.tabs.listAll on Orca 1.4.248–1.4.261 and cl
           updates.push(params)
           return {}
         }
+        if (method === 'agents.list') return { agents: [] }
         throw new Error(`unexpected host method ${method}`)
       }
     },
@@ -812,6 +818,381 @@ test('worker falls back to session.tabs.listAll on Orca 1.4.248–1.4.261 and cl
     deactivate()
     if (previous === undefined) delete process.env.ORCA_USER_DATA_PATH
     else process.env.ORCA_USER_DATA_PATH = previous
+    await runtime.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('derives terminal TTFT and TPS from Claude Code transcript entries', () => {
+  const parser = new ClaudeTranscriptParser()
+  parser.ingestLine(
+    JSON.stringify({
+      type: 'api-request',
+      id: 'req-1',
+      timestamp: '2026-12-23T03:00:00.000Z',
+      params: { model: 'claude-sonnet-4-5' }
+    })
+  )
+  parser.ingestLine('not json')
+  parser.ingestLine(JSON.stringify({ type: 'user', message: { role: 'user' } }))
+  parser.ingestLine(
+    JSON.stringify({
+      type: 'assistant',
+      requestRef: 'req-1',
+      apiBlockIndex: 0,
+      timestamp: '2026-12-23T03:00:01.200Z',
+      thinkingDurationMs: 200,
+      message: { model: 'claude-sonnet-4-5', usage: { output_tokens: 600 } }
+    })
+  )
+  parser.ingestLine(
+    JSON.stringify({
+      type: 'assistant',
+      requestRef: 'req-1',
+      apiBlockIndex: 1,
+      timestamp: '2026-12-23T03:00:02.200Z',
+      message: { model: 'claude-sonnet-4-5', usage: { output_tokens: 600 } }
+    })
+  )
+  const metrics = parser.latestMetrics({ sessionId: 'sess-1', agent: 'claude' })
+  assert.ok(metrics)
+  assert.equal(metrics.source, 'terminal')
+  assert.equal(metrics.requestId, 'req-1')
+  assert.equal(metrics.model, 'claude-sonnet-4-5')
+  assert.equal(metrics.outputTokens, 600)
+  assert.equal(metrics.estimated, false)
+  assert.equal(metrics.tokensEstimated, false)
+  assert.equal(metrics.tpsEstimated, false)
+  assert.equal(metrics.ttftMs, 1000)
+  assert.equal(metrics.tps, 500)
+  assert.equal(metrics.blocks, 2)
+  assert.equal(metrics.running, false)
+  assert.equal(metrics.updatedAt, Date.parse('2026-12-23T03:00:02.200Z'))
+  const status = formatStatus(metrics, metrics.updatedAt + 500)
+  assert.match(status.text, /^TTFT\s+1\.0s ·\s+500 tps$/)
+  assert.match(status.tooltip, /claude-sonnet-4-5/)
+  assert.match(status.tooltip, /来自 Claude Code 记录/)
+  assert.match(status.tooltip, /解码耗时/)
+})
+
+test('marks terminal TPS approximate and leaves TTFT unknown without a thinking duration', () => {
+  const parser = new ClaudeTranscriptParser()
+  parser.ingestLine(
+    JSON.stringify({
+      type: 'api-request',
+      id: 'req-a',
+      timestamp: '2026-12-23T03:00:00.000Z',
+      params: { model: 'claude-opus' }
+    })
+  )
+  parser.ingestLine(
+    JSON.stringify({
+      type: 'assistant',
+      requestRef: 'req-a',
+      apiBlockIndex: 0,
+      timestamp: '2026-12-23T03:00:02.000Z',
+      message: { model: 'claude-opus', usage: { output_tokens: 400 } }
+    })
+  )
+  // A newer request without response blocks yet is skipped.
+  parser.ingestLine(
+    JSON.stringify({
+      type: 'api-request',
+      id: 'req-b',
+      timestamp: '2026-12-23T03:00:05.000Z',
+      params: { model: 'claude-opus' }
+    })
+  )
+  const metrics = parser.latestMetrics({ sessionId: 'sess-2', agent: 'claude' })
+  assert.ok(metrics)
+  assert.equal(metrics.requestId, 'req-a')
+  assert.equal(metrics.ttftMs, null)
+  assert.equal(metrics.tps, 200)
+  assert.equal(metrics.estimated, true)
+  assert.equal(metrics.tokensEstimated, false)
+  assert.equal(metrics.tpsEstimated, true)
+  const status = formatStatus(metrics, 0)
+  assert.equal(status.text.includes('TTFT     —'), true)
+  assert.equal(status.text.includes('≈'), true)
+  assert.match(status.tooltip, /TTFT unavailable/)
+  assert.match(status.tooltip, /request→last block/)
+  assert.match(status.tooltip, /来自 Claude Code 记录/)
+})
+
+test('evicts old transcript requests so memory stays bounded', () => {
+  const parser = new ClaudeTranscriptParser()
+  for (let index = 0; index < 17; index++) {
+    const id = `req-${index}`
+    parser.ingestLine(
+      JSON.stringify({
+        type: 'api-request',
+        id,
+        timestamp: `2026-12-23T03:00:${String(index).padStart(2, '0')}.000Z`,
+        params: { model: 'claude-sonnet-4-5' }
+      })
+    )
+    parser.ingestLine(
+      JSON.stringify({
+        type: 'assistant',
+        requestRef: id,
+        apiBlockIndex: 0,
+        timestamp: `2026-12-23T03:00:${String(index).padStart(2, '0')}.500Z`,
+        thinkingDurationMs: 100,
+        message: { usage: { output_tokens: 100 } }
+      })
+    )
+  }
+  // req-0 was evicted, so its late block is ignored and req-16 stays latest.
+  parser.ingestLine(
+    JSON.stringify({
+      type: 'assistant',
+      requestRef: 'req-0',
+      apiBlockIndex: 1,
+      timestamp: '2026-12-23T03:01:00.000Z',
+      message: { usage: { output_tokens: 999 } }
+    })
+  )
+  assert.equal(parser.latestMetrics()?.requestId, 'req-16')
+  assert.equal(parser.latestMetrics()?.outputTokens, 100)
+})
+
+test('parses terminal agents from the host agents.list result', () => {
+  const rows = parseHostAgents({
+    agents: [
+      { terminalId: 't1', title: 'work', agent: 'claude', state: 'working', stateStartedAt: 500, sessionId: 'sess-1' },
+      { terminalId: 't2', title: 'old orca', agent: 'claude', state: 'done', stateStartedAt: 100 },
+      { terminalId: 't3', agent: 'codex', state: 'working', stateStartedAt: 900, sessionId: 'sess-3' }
+    ]
+  })
+  assert.deepEqual(rows, [
+    {
+      id: 'sess-1',
+      kind: 'terminal',
+      agent: 'claude',
+      state: 'working',
+      worktreeId: null,
+      title: 'work',
+      updatedAt: 500,
+      paneKey: null
+    },
+    {
+      id: 'sess-3',
+      kind: 'terminal',
+      agent: 'codex',
+      state: 'working',
+      worktreeId: null,
+      title: null,
+      updatedAt: 900,
+      paneKey: null
+    }
+  ])
+  assert.deepEqual(parseHostAgents(null), [])
+})
+
+test('tails transcript files incrementally and recovers from truncation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ttft-tps-tail-'))
+  try {
+    const path = join(dir, 'sess.jsonl')
+    await writeFile(path, 'first\npart')
+    const tail = new TranscriptTail()
+    const lines: string[] = []
+    await tail.read(path, (line) => lines.push(line))
+    assert.deepEqual(lines, ['first'])
+    await writeFile(path, 'first\npartial done\nsecond\n')
+    await tail.read(path, (line) => lines.push(line))
+    assert.deepEqual(lines, ['first', 'partial done', 'second'])
+    await tail.read(path, (line) => lines.push(line))
+    assert.deepEqual(lines, ['first', 'partial done', 'second'])
+    let resets = 0
+    await writeFile(path, 'fresh\n')
+    await tail.read(
+      path,
+      (line) => lines.push(line),
+      () => {
+        resets += 1
+      }
+    )
+    assert.equal(resets, 1)
+    assert.deepEqual(lines, ['first', 'partial done', 'second', 'fresh'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('discovers and tails Claude transcripts under CLAUDE_CONFIG_DIR layout', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ttft-tps-config-'))
+  try {
+    const projectDir = join(dir, 'projects', '-tmp-project')
+    await mkdir(projectDir, { recursive: true })
+    const sessionId = 'sess-claude-1'
+    await writeFile(
+      join(projectDir, `${sessionId}.jsonl`),
+      [
+        JSON.stringify({
+          type: 'api-request',
+          id: 'req-1',
+          timestamp: '2026-12-23T03:00:00.000Z',
+          params: { model: 'claude-sonnet-4-5' }
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          requestRef: 'req-1',
+          apiBlockIndex: 0,
+          timestamp: '2026-12-23T03:00:01.000Z',
+          thinkingDurationMs: 250,
+          message: { model: 'claude-sonnet-4-5', usage: { output_tokens: 250 } }
+        })
+      ].join('\n') + '\n'
+    )
+    const source = new ClaudeTranscriptSource({ configDir: dir })
+    const orca = {
+      host: {
+        call: async (method: string) => {
+          assert.equal(method, 'agents.list')
+          return {
+            agents: [
+              { terminalId: 't1', title: 'work', agent: 'claude', state: 'working', stateStartedAt: 500, sessionId },
+              { terminalId: 't2', title: 'no session', agent: 'claude', state: 'working', stateStartedAt: 600 },
+              { terminalId: 't3', title: 'codex', agent: 'codex', state: 'working', stateStartedAt: 700, sessionId: 'sess-codex' },
+              { terminalId: 't4', title: 'missing transcript', agent: 'claude', state: 'working', stateStartedAt: 800, sessionId: 'sess-missing' }
+            ]
+          }
+        }
+      }
+    } as unknown as OrcaWorkerApi
+    const rows = await source.list(orca)
+    assert.deepEqual(rows.map((row) => row.id), [sessionId])
+    assert.equal(rows[0].kind, 'terminal')
+    const metrics = await source.poll(sessionId, { sessionId, agent: 'claude' })
+    assert.ok(metrics)
+    assert.equal(metrics.ttftMs, 750)
+    assert.equal(metrics.outputTokens, 250)
+    assert.equal(metrics.tps, 1000)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('picks working terminal sessions alongside chats without mixing their identities', () => {
+  const rows = [
+    ...parseAgentList({
+      agents: [
+        { id: 'chat-done', kind: 'chat', agent: 'claude', state: 'done', updatedAt: 900 },
+        { id: 'chat-working', kind: 'chat', agent: 'claude', state: 'working', updatedAt: 100 }
+      ]
+    }),
+    ...parseHostAgents({
+      agents: [
+        { agent: 'claude', state: 'working', stateStartedAt: 500, sessionId: 'term-1' },
+        { agent: 'claude', state: 'done', stateStartedAt: 800, sessionId: 'term-done' }
+      ]
+    })
+  ]
+  assert.equal(pickAgentSession(rows, null)?.id, 'term-1')
+  assert.equal(pickAgentSession(rows, 'chat:chat-working')?.id, 'chat-working')
+  assert.equal(sessionKey(rows[0]), 'chat:chat-done')
+  assert.equal(sessionKey(rows[2]), 'terminal:term-1')
+  assert.equal(pickAgentSession(rows, 'terminal:term-done')?.id, 'term-1')
+  assert.equal(pickAgentSession([], null), null)
+})
+
+test('worker follows a Claude terminal agent through the host agents.list API', async () => {
+  const runtime = await startFakeRuntime((request) => {
+    if (request.method === 'agent.list') return { agents: [] }
+    return undefined
+  })
+  const dir = await mkdtemp(join(tmpdir(), 'ttft-tps-terminal-'))
+  const configDir = join(dir, 'claude')
+  const projectDir = join(configDir, 'projects', '-tmp-terminal-project')
+  const sessionId = 'term-session-1'
+  const previous = process.env.ORCA_USER_DATA_PATH
+  const previousConfig = process.env.CLAUDE_CONFIG_DIR
+  const updates: Record<string, unknown>[] = []
+  const logs: string[] = []
+  const fakeOrca = {
+    events: { on: () => {} },
+    host: {
+      call: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'statusBar.update') {
+          updates.push(params)
+          return {}
+        }
+        if (method === 'agents.list') {
+          return {
+            agents: [
+              {
+                terminalId: 't1',
+                title: 'terminal work',
+                agent: 'claude',
+                state: 'working',
+                stateStartedAt: 500,
+                sessionId
+              }
+            ]
+          }
+        }
+        throw new Error(`unexpected host method ${method}`)
+      }
+    },
+    log: (message: string) => {
+      logs.push(message)
+    }
+  } as unknown as OrcaWorkerApi
+  try {
+    await mkdir(projectDir, { recursive: true })
+    await writeFile(
+      join(projectDir, `${sessionId}.jsonl`),
+      [
+        JSON.stringify({
+          type: 'api-request',
+          id: 'req-1',
+          timestamp: '2026-12-23T03:00:00.000Z',
+          params: { model: 'claude-sonnet-4-5' }
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          requestRef: 'req-1',
+          apiBlockIndex: 0,
+          timestamp: '2026-12-23T03:00:01.200Z',
+          thinkingDurationMs: 200,
+          message: { model: 'claude-sonnet-4-5', usage: { output_tokens: 600 } }
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          requestRef: 'req-1',
+          apiBlockIndex: 1,
+          timestamp: '2026-12-23T03:00:02.200Z',
+          message: { model: 'claude-sonnet-4-5', usage: { output_tokens: 600 } }
+        })
+      ].join('\n') + '\n'
+    )
+    await writeFile(
+      join(dir, 'orca-runtime.json'),
+      JSON.stringify({
+        authToken: 'terminal-token',
+        transports: [{ kind: 'unix', endpoint: runtime.endpoint }]
+      })
+    )
+    process.env.ORCA_USER_DATA_PATH = dir
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    activate(fakeOrca)
+    await waitFor(() => updates.length > 0)
+    const first = updates[0]
+    assert.equal(first.id, 'ttft-tps')
+    assert.match(String(first.text), /^TTFT\s+1\.0s ·\s+500 tps$/)
+    assert.match(String(first.tooltip), /来自 Claude Code 记录/)
+    assert.match(String(first.tooltip), /claude-sonnet-4-5/)
+    assert.equal(
+      logs.some((line) => line.includes(`following Orca terminal session ${sessionId} (claude)`)),
+      true
+    )
+    assert.equal(runtime.requests.some((request) => request.method === 'agentSession.history'), false)
+  } finally {
+    deactivate()
+    if (previous === undefined) delete process.env.ORCA_USER_DATA_PATH
+    else process.env.ORCA_USER_DATA_PATH = previous
+    if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previousConfig
     await runtime.close()
     await rm(dir, { recursive: true, force: true })
   }

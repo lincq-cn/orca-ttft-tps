@@ -12,9 +12,11 @@ import {
 import type { AgentRow, RuntimeResponse } from './compat'
 import { MetricsStore, formatStatus } from './metrics'
 import type { RequestMetrics } from './metrics'
+import { ClaudeTranscriptSource } from './terminal'
 
 export { parseAgentList, parseSessionTabs } from './compat'
 export type { AgentRow, RuntimeResponse } from './compat'
+export { parseHostAgents } from './terminal'
 
 const STATUS_ID = 'ttft-tps'
 const POLL_MS = 1000
@@ -241,45 +243,82 @@ export class RuntimeClient {
 }
 
 /**
+ * Stable identity for a followed session across chat and terminal kinds.
+ *
+ * @Author: lcq
+ * @AI: Claude Code | Anthropic
+ */
+export function sessionKey(agent: Pick<AgentRow, 'id' | 'kind'>): string {
+  return `${agent.kind ?? 'unknown'}:${agent.id}`
+}
+
+function pickNewest(
+  candidates: readonly AgentRow[],
+  matchCurrent: (agent: AgentRow) => boolean
+): AgentRow | null {
+  if (candidates.length === 0) return null
+  const working = candidates.filter((agent) => agent.state === 'working')
+  const pool = working.length > 0 ? working : candidates
+  let best = pool[0]
+  for (const agent of pool) {
+    const diff = (agent.updatedAt ?? 0) - (best.updatedAt ?? 0)
+    if (diff > 0 || (diff === 0 && matchCurrent(agent))) best = agent
+  }
+  const existing = pool.find(matchCurrent)
+  // Between two actively working sessions, keep the followed one unless the
+  // other has clearly newer activity, so parallel work does not make the
+  // status bar flip back and forth.
+  if (
+    existing &&
+    existing.state === 'working' &&
+    best.state === 'working' &&
+    (existing.updatedAt ?? 0) >= (best.updatedAt ?? 0) - 1500
+  ) {
+    return existing
+  }
+  return best
+}
+
+/**
  * Picks the Orca chat session to report on: the working chat with the newest
  * activity, otherwise the chat with the newest activity. Terminal sessions are
  * ignored because Orca's structured journal only covers chat sessions.
  */
 export function pickChatSession(agents: readonly AgentRow[], current: string | null): AgentRow | null {
   const chats = agents.filter((agent) => agent.kind === 'chat')
-  if (chats.length === 0) return null
-  const working = chats.filter((agent) => agent.state === 'working')
-  const pool = working.length > 0 ? working : chats
-  let best = pool[0]
-  for (const agent of pool) {
-    const diff = (agent.updatedAt ?? 0) - (best.updatedAt ?? 0)
-    if (diff > 0 || (diff === 0 && agent.id === current)) best = agent
-  }
-  if (current !== null) {
-    const existing = pool.find((agent) => agent.id === current)
-    // Between two actively working chats, keep the followed one unless the
-    // other has clearly newer activity, so parallel work does not make the
-    // status bar flip back and forth.
-    if (
-      existing &&
-      existing.state === 'working' &&
-      best.state === 'working' &&
-      (existing.updatedAt ?? 0) >= (best.updatedAt ?? 0) - 1500
-    ) {
-      return existing
-    }
-  }
-  return best
+  return pickNewest(chats, (agent) => current !== null && agent.id === current)
+}
+
+/**
+ * Picks the session to report on across chat and terminal agents: the working
+ * session with the newest activity, otherwise the session with the newest
+ * activity. `currentKey` comes from `sessionKey` so a chat and a terminal
+ * session with the same id cannot be confused.
+ *
+ * @Author: lcq
+ * @AI: Claude Code | Anthropic
+ */
+export function pickAgentSession(
+  agents: readonly AgentRow[],
+  currentKey: string | null
+): AgentRow | null {
+  const candidates = agents.filter(
+    (agent) => agent.kind === 'chat' || agent.kind === 'terminal'
+  )
+  return pickNewest(candidates, (agent) => currentKey !== null && sessionKey(agent) === currentKey)
 }
 
 let timer: ReturnType<typeof setInterval> | undefined
 let client: RuntimeClient | null = null
 let locator = new ChatSessionLocator()
+let terminalSource = new ClaudeTranscriptSource()
 let store = new MetricsStore()
+let currentKey: string | null = null
 let currentSessionId: string | null = null
 let currentAgent: string | null = null
 let lastSignature = ''
 let lastError = ''
+let lastTerminalError = ''
 let polling = false
 
 async function publish(orca: OrcaWorkerApi, metrics: RequestMetrics | null): Promise<void> {
@@ -305,21 +344,49 @@ async function publish(orca: OrcaWorkerApi, metrics: RequestMetrics | null): Pro
 }
 
 async function pollOnce(orca: OrcaWorkerApi, runtime: RuntimeClient): Promise<void> {
-  const chosen = pickChatSession(await locator.list(runtime), currentSessionId)
+  // agent.list also returns terminal rows keyed by Orca session id; those are
+  // not the provider session ids agents.list exposes, so keep chat rows only.
+  const chatRows = (await locator.list(runtime)).filter((row) => row.kind === 'chat')
+  let terminalRows: AgentRow[] = []
+  try {
+    terminalRows = await terminalSource.list(orca)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (message !== lastTerminalError) {
+      lastTerminalError = message
+      orca.log(`ttft-tps: terminal agent discovery failed: ${message}`)
+    }
+  }
+  const chosen = pickAgentSession([...chatRows, ...terminalRows], currentKey)
   if (!chosen) {
+    currentKey = null
     currentSessionId = null
     currentAgent = null
     store.clear()
+    terminalSource.reset()
     await publish(orca, null)
     return
   }
-  if (chosen.id !== currentSessionId) {
+  const key = sessionKey(chosen)
+  if (key !== currentKey) {
     orca.log(
-      `ttft-tps: following Orca chat session ${chosen.id}${chosen.agent ? ` (${chosen.agent})` : ''}`
+      `ttft-tps: following Orca ${chosen.kind === 'terminal' ? 'terminal' : 'chat'} session ${chosen.id}${
+        chosen.agent ? ` (${chosen.agent})` : ''
+      }`
     )
+    currentKey = key
     currentSessionId = chosen.id
     currentAgent = chosen.agent
     store.clear()
+    terminalSource.reset()
+  }
+  if (chosen.kind === 'terminal') {
+    const metrics = await terminalSource.poll(chosen.id, {
+      sessionId: chosen.id,
+      agent: chosen.agent ?? currentAgent
+    })
+    await publish(orca, metrics)
+    return
   }
   const historyResponse = await runtime.call('agentSession.history', {
     sessionId: chosen.id,
@@ -329,6 +396,7 @@ async function pollOnce(orca: OrcaWorkerApi, runtime: RuntimeClient): Promise<vo
   if (historyResponse.ok !== true) {
     const message = historyResponse.error?.message ?? 'Orca runtime agentSession.history failed'
     if (/not_found|unknown|identity_required|no_such/i.test(message)) {
+      currentKey = null
       currentSessionId = null
       currentAgent = null
       store.clear()
@@ -363,12 +431,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
   locator = new ChatSessionLocator()
+  terminalSource = new ClaudeTranscriptSource()
   client = new RuntimeClient(undefined, () => locator.reset())
   store = new MetricsStore()
+  currentKey = null
   currentSessionId = null
   currentAgent = null
   lastSignature = ''
   lastError = ''
+  lastTerminalError = ''
   polling = false
 
   const refresh = (): void => {
@@ -389,10 +460,13 @@ export function deactivate(): void {
   }
   client = null
   locator = new ChatSessionLocator()
+  terminalSource.reset()
   store.clear()
+  currentKey = null
   currentSessionId = null
   currentAgent = null
   lastSignature = ''
   lastError = ''
+  lastTerminalError = ''
   polling = false
 }
