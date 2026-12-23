@@ -17,7 +17,7 @@ Hovering the item shows the agent/model, output token count (marked as an estima
 ## Features
 
 - **Two numbers, one glance** — first-token latency and generation speed for the latest Orca chat turn.
-- **Orca-native and agent-agnostic** — the worker reads Orca's runtime metadata and calls Orca's local runtime (`agent.list`, `agentSession.history`) over the local IPC socket. It does not parse Claude Code, Codex or Pi transcript files.
+- **Orca-native and agent-agnostic** — the worker reads Orca's runtime metadata and calls Orca's local runtime (`agent.list` or, on older releases, `session.tabs.listAll`; then `agentSession.history`) over the local IPC socket. It does not parse Claude Code, Codex or Pi transcript files.
 - **Cross-platform** — macOS and Linux use the runtime's unix socket; Windows uses its named pipe. The runtime metadata file is found via `ORCA_USER_DATA_PATH` or each platform's Orca data directory.
 - **Live while streaming** — while a turn is running, the speed is refreshed from the turn's current end time; the previous turn stays visible while a new turn waits for its first token.
 - **Fixed width** — values are padded with figure spaces so the status bar never jitters as numbers change (`9 tps` → `158 tps` → `1204 tps`). TTFT under one second is shown in milliseconds (e.g. ` 412ms`), 1–99.9 s keeps one decimal, longer values use whole seconds. An estimated speed is prefixed with `≈`.
@@ -29,7 +29,7 @@ Hovering the item shows the agent/model, output token count (marked as an estima
 Requires **Orca 1.4.248 or newer**. No other software is needed.
 
 - **Plugin directory** — after the community listing is live: `orca plugin install lincq-cn.ttft-tps`
-- **From GitHub** — `orca plugin install lincq-cn/orca-ttft-tps@v0.3.0`
+- **From GitHub** — `orca plugin install lincq-cn/orca-ttft-tps@v0.3.1`
 - **From a folder** — `orca plugin install /path/to/ttft-tps`
 
 This is a trusted worker: Orca asks you to approve the grant once, bound to the release's fingerprint. Re-run with `--approve <fingerprint>` to accept it.
@@ -39,12 +39,21 @@ This is a trusted worker: Orca asks you to approve the grant once, bound to the 
 Every second, and immediately on `agent.status.changed`, the worker:
 
 1. Reads `<Orca user data>/orca-runtime.json` (`ORCA_USER_DATA_PATH` if set; otherwise `~/Library/Application Support/orca` on macOS, `%APPDATA%/Orca` on Windows, `~/.config/orca` on Linux). It takes `authToken` and the local `unix` / `named-pipe` transport from `transports` (falling back to the legacy `transport` field).
-2. Calls `agent.list` on that socket and follows the newest working `chat` session (or the newest chat session when none is working). Terminal sessions are ignored because Orca's structured journal only covers chat.
+2. Lists chat sessions on that socket and follows the newest working `chat` session (or the newest chat session when none is working). Terminal sessions are ignored because Orca's structured journal only covers chat. On Orca 1.4.262+ this uses `agent.list`; on Orca 1.4.248–1.4.261, which predates `agent.list`, it falls back to `session.tabs.listAll` and can only see currently open chat tabs.
 3. Calls `agentSession.history { sessionId, direction: 'tail', limit: 80 }` and computes metrics from the returned journal page.
+
+### Compatibility
+
+Version-dependent runtime details live in `src/compat.ts`: an ordered list of session-discovery strategies (newest first) plus the host's status bar limits. The worker caches the first strategy Orca supports and re-probes after a runtime reconnect, so upgrading Orca switches back to `agent.list` automatically. To drop support for an old Orca release, delete its strategy and tests and raise `engines.orca` in `orca-plugin.json`.
+
+| Orca version | Chat session discovery |
+| --- | --- |
+| 1.4.262+ | `agent.list` |
+| 1.4.248–1.4.261 | `session.tabs.listAll` (open chat tabs only) |
 
 ### Formulas
 
-Orca's journal stores each chat turn as a `turn` item with `requestedAt`, `startedAt` and `completedAt`, plus message/tool-call items with `observedAt`:
+Orca's journal stores each chat turn as a `turn` item with `requestedAt`, `startedAt` and `completedAt`, plus message/tool-call items with `observedAt`. Older journals that carry the turn record in a `status` item's `turnLifecycle` field are read the same way:
 
 ```
 TTFT = turn.startedAt - turn.requestedAt

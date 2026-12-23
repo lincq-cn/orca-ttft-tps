@@ -17,7 +17,7 @@ TTFT 2.0s · ≈ 185 tps
 ## 功能
 
 - **两个数字，一眼可见** — 最近一次 Orca 对话轮次的首字延迟与生成速度。
-- **Orca 原生、与 agent 无关** — Worker 读取 Orca runtime 元数据，通过本地 IPC socket 调用 Orca 本地 runtime（`agent.list`、`agentSession.history`）；不解析 Claude Code、Codex、Pi 的本地会话文件。
+- **Orca 原生、与 agent 无关** — Worker 读取 Orca runtime 元数据，通过本地 IPC socket 调用 Orca 本地 runtime（`agent.list`，旧版本回退 `session.tabs.listAll`；随后 `agentSession.history`）；不解析 Claude Code、Codex、Pi 的本地会话文件。
 - **跨平台** — macOS 与 Linux 使用 runtime 的 unix socket，Windows 使用 named pipe；runtime 元数据文件通过 `ORCA_USER_DATA_PATH` 或各平台的 Orca 数据目录定位。
 - **流式生成时实时更新** — 轮次运行中按当前时间刷新速度；新轮次等待首个 token 时继续显示上一轮读数，不会突然清空。
 - **宽度固定** — 用 figure space 补齐，数值变化时状态栏不会抖动（`9 tps` → `158 tps` → `1204 tps`）。小于 1 秒的 TTFT 显示毫秒（如 ` 412ms`），1 秒到 99.9 秒保留一位小数，更长显示整秒。估算的速度前会加 `≈`。
@@ -29,7 +29,7 @@ TTFT 2.0s · ≈ 185 tps
 需要 **Orca 1.4.248 或更高版本**，不需要安装其他软件。
 
 - **插件目录** — 社区目录收录后：`orca plugin install lincq-cn.ttft-tps`
-- **从 GitHub 安装** — `orca plugin install lincq-cn/orca-ttft-tps@v0.3.0`
+- **从 GitHub 安装** — `orca plugin install lincq-cn/orca-ttft-tps@v0.3.1`
 - **从本地目录安装** — `orca plugin install /path/to/ttft-tps`
 
 这是 trusted worker：Orca 会要求你批准一次授权，并绑定到该版本的指纹。按提示用 `--approve <fingerprint>` 重新执行即可。
@@ -39,12 +39,21 @@ TTFT 2.0s · ≈ 185 tps
 Worker 每秒一次、并在收到 `agent.status.changed` 时立即执行：
 
 1. 读取 `<Orca 用户数据目录>/orca-runtime.json`（若设置了 `ORCA_USER_DATA_PATH` 则优先使用；否则 macOS 为 `~/Library/Application Support/orca`，Windows 为 `%APPDATA%/Orca`，Linux 为 `~/.config/orca`）。从 `transports` 中取 `authToken` 与本地的 `unix` / `named-pipe` 传输方式（没有时回退到旧版 `transport` 字段）。
-2. 在该 socket 上调用 `agent.list`，跟随最新的 working 状态的 `chat` 会话（没有 working 会话时取最新 chat 会话）。终端会话不参与，因为 Orca 的结构化日志只覆盖对话。
+2. 在该 socket 上列出 chat 会话，跟随最新的 working 状态的 `chat` 会话（没有 working 会话时取最新 chat 会话）。终端会话不参与，因为 Orca 的结构化日志只覆盖对话。Orca 1.4.262 及以上调用 `agent.list`；1.4.248–1.4.261 尚无 `agent.list`，回退到 `session.tabs.listAll`，只能看到当前打开的 chat 标签页。
 3. 调用 `agentSession.history { sessionId, direction: 'tail', limit: 80 }`，根据返回的日志页计算指标。
+
+### 版本兼容
+
+与 Orca 版本相关的 runtime 细节都集中在 `src/compat.ts`：按新到旧排列的会话发现策略列表，以及宿主状态栏字段上限。Worker 会缓存 Orca 支持的第一个策略，并在 runtime 重连后重新探测，因此升级 Orca 后会自动切回 `agent.list`。将来不再支持旧版本时，删掉对应策略及其测试，并调高 `orca-plugin.json` 里的 `engines.orca` 即可。
+
+| Orca 版本 | Chat 会话发现方式 |
+| --- | --- |
+| 1.4.262+ | `agent.list` |
+| 1.4.248–1.4.261 | `session.tabs.listAll`（仅当前打开的 chat 标签页） |
 
 ### 计算公式
 
-Orca 的日志把每个对话轮次存成 `turn` item，带 `requestedAt`、`startedAt`、`completedAt`，消息与工具调用 item 带 `observedAt`：
+Orca 的日志把每个对话轮次存成 `turn` item，带 `requestedAt`、`startedAt`、`completedAt`，消息与工具调用 item 带 `observedAt`。旧版日志把轮次记录放在 `status` item 的 `turnLifecycle` 字段里，读取方式相同：
 
 ```
 TTFT = turn.startedAt - turn.requestedAt

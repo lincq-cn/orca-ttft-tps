@@ -209,13 +209,25 @@ function parseItems(page: Body): Item[] {
   return items
 }
 
+/**
+ * Reads the turn record carried by a journal item. Orca emits `kind: 'turn'`
+ * items; older journals carry the same record in a `status` item's
+ * `turnLifecycle` field.
+ */
+function turnBody(body: Body): Body | null {
+  if (body.kind === 'turn') return body
+  if (body.kind !== 'status') return null
+  return asRecord(body.turnLifecycle)
+}
+
 function collectTurns(page: Body, items: readonly Item[]): TurnInfo[] {
   const turns = new Map<string, TurnInfo>()
   for (const item of items) {
-    if (item.body.kind !== 'turn') continue
-    const turnId = nonEmptyString(item.body.turnId)
+    const body = turnBody(item.body)
+    if (!body) continue
+    const turnId = nonEmptyString(body.turnId)
     if (!turnId) continue
-    turns.set(turnId, makeTurn(turnId, item.body, item))
+    turns.set(turnId, makeTurn(turnId, body, item))
   }
   const latestRecord = asRecord(asRecord(page.latestTurn)?.turn)
   if (latestRecord) {
@@ -273,7 +285,7 @@ function outputItemsForTurn(turn: TurnInfo, items: readonly Item[]): OutputItem[
   const start = turn.item.sequence
   let end = Number.POSITIVE_INFINITY
   for (const item of items) {
-    if (item.body.kind === 'turn' && item.sequence > start) {
+    if (turnBody(item.body) && item.sequence > start) {
       end = item.sequence
       break
     }

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ttft-tps",
   "name": "TTFT / TPS",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Shows the latest Orca chat request's time to first token and output speed in Orca's status bar. Works for any agent or model in Orca chat, on macOS, Windows and Linux, with no proxy or external tools. 在 Orca 状态栏显示最近一次 Orca 对话请求的首字延迟与输出速度；适用于 Orca 对话里的任意 agent 与模型，支持 macOS、Windows、Linux，不依赖代理或外部工具。",
   "author": {
     "name": "林垂铨",

@@ -6,6 +6,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  ChatSessionLocator,
+  clampStatusBarText,
+  clampStatusBarTooltip,
+  parseSessionTabs
+} from './compat'
 import { MetricsStore, estimateTokens, formatStatus } from './metrics'
 import type { RequestMetrics } from './metrics'
 import activate, {
@@ -103,6 +109,14 @@ type FakeRuntime = {
   close(): Promise<void>
 }
 
+/** Returning this from a fake runtime handler sends an `ok: false` RPC error. */
+class FakeRpcError {
+  constructor(
+    readonly code: string,
+    readonly message: string
+  ) {}
+}
+
 async function startFakeRuntime(
   handler: (request: Record<string, unknown>) => unknown
 ): Promise<FakeRuntime> {
@@ -132,7 +146,11 @@ async function startFakeRuntime(
         requests.push(request)
         const reply = handler(request)
         if (reply !== undefined) {
-          socket.write(`${JSON.stringify({ id: request.id, ok: true, result: reply })}\n`)
+          const envelope =
+            reply instanceof FakeRpcError
+              ? { id: request.id, ok: false, error: { code: reply.code, message: reply.message } }
+              : { id: request.id, ok: true, result: reply }
+          socket.write(`${JSON.stringify(envelope)}\n`)
         }
       }
     })
@@ -348,6 +366,49 @@ test('falls back to sequence range when turn scope ids use another scheme', () =
   assert.equal(metrics.outputTokens, estimateTokens('fallback works') + estimateTokens('still same turn'))
 })
 
+test('reads turns carried by legacy status items with turnLifecycle', () => {
+  const turnId = 'turn-legacy'
+  const store = new MetricsStore()
+  const metrics = store.ingestHistory(
+    page([
+      item(
+        1,
+        1000,
+        {
+          kind: 'status',
+          text: 'running',
+          turnLifecycle: {
+            turnId,
+            state: 'completed',
+            requestedAt: 1000,
+            startedAt: 1200,
+            completedAt: 2200
+          }
+        },
+        { kind: 'thread' },
+        'legacy-turn-item'
+      ),
+      outputItem(2, 1200, message('assistant', 'legacy answer'), 'legacy-turn-item'),
+      item(
+        3,
+        3000,
+        {
+          kind: 'status',
+          text: 'idle',
+          turnLifecycle: { turnId: 'turn-legacy-next', state: 'running', requestedAt: 3000 }
+        },
+        { kind: 'thread' },
+        'legacy-turn-next'
+      )
+    ]),
+    4000
+  )
+  assert.ok(metrics)
+  assert.equal(metrics.requestId, turnId)
+  assert.equal(metrics.ttftMs, 200)
+  assert.equal(metrics.outputTokens, estimateTokens('legacy answer'))
+})
+
 test('formats fixed-width TTFT and TPS fields without rounding overflow', () => {
   const accent = formatStatus(baseMetrics({ ttftMs: 999.4, tps: 451.4, estimated: true }), 10_000)
   assert.equal(accent.text, 'TTFT 999ms · ≈ 451 tps')
@@ -458,6 +519,112 @@ test('picks the newest working chat session and ignores terminal sessions', () =
   assert.equal(pickChatSession(parseAgentList({ agents: [{ id: 'term-1', kind: 'terminal', state: 'working' }] }), null), null)
 })
 
+test('parses session.tabs.listAll snapshots into chat rows', () => {
+  const agents = parseSessionTabs({
+    snapshots: [
+      {
+        worktree: 'folder:1',
+        tabs: [
+          { type: 'terminal', id: 'tab-term' },
+          { type: 'agent-session', id: 'tab-1', sessionId: 'chat-1', agent: 'claude', title: 'first', chatStatus: { state: 'working', updatedAt: 500 } }
+        ]
+      },
+      {
+        worktree: 'folder:2',
+        tabs: [
+          // Open chat tab without a live host status row.
+          { type: 'agent-session', id: 'tab-2', sessionId: 'chat-2', agent: 'codex', title: 'second' },
+          // The same session may be mirrored in more than one snapshot.
+          { type: 'agent-session', id: 'tab-1b', sessionId: 'chat-1', agent: 'claude', title: 'first' }
+        ]
+      },
+      {
+        worktree: 'folder:3',
+        tabs: [
+          // A later snapshot carries the chatStatus the earlier copy lacked.
+          { type: 'agent-session', id: 'tab-2b', sessionId: 'chat-2', agent: 'codex', title: 'second', chatStatus: { state: 'done', updatedAt: 900 } }
+        ]
+      }
+    ]
+  })
+  assert.equal(agents.length, 2)
+  assert.deepEqual(agents[0], {
+    id: 'chat-1',
+    kind: 'chat',
+    agent: 'claude',
+    state: 'working',
+    worktreeId: 'folder:1',
+    title: 'first',
+    updatedAt: 500,
+    paneKey: null
+  })
+  assert.equal(agents[1].id, 'chat-2')
+  assert.equal(agents[1].state, 'done')
+  assert.equal(agents[1].updatedAt, 900)
+  assert.equal(agents[1].worktreeId, 'folder:3')
+  // A duplicate without chatStatus never overwrites the row that has one.
+  const agentsFromStatuslessDuplicate = parseSessionTabs({
+    snapshots: [
+      { worktree: 'folder:1', tabs: [{ type: 'agent-session', id: 'tab-1', sessionId: 'chat-1', chatStatus: { state: 'working', updatedAt: 500 } }] },
+      { worktree: 'folder:2', tabs: [{ type: 'agent-session', id: 'tab-1b', sessionId: 'chat-1' }] }
+    ]
+  })
+  assert.equal(agentsFromStatuslessDuplicate[0].state, 'working')
+  assert.equal(agentsFromStatuslessDuplicate[0].updatedAt, 500)
+  assert.deepEqual(parseSessionTabs(null), [])
+})
+
+test('ChatSessionLocator falls back to session.tabs.listAll on older Orca and caches the choice', async () => {
+  const calls: string[] = []
+  const caller = {
+    call: async (method: string, params: unknown) => {
+      calls.push(method)
+      if (method === 'agent.list') {
+        return { ok: false, error: { code: 'method_not_found', message: 'Unknown method: agent.list' } }
+      }
+      assert.equal(method, 'session.tabs.listAll')
+      assert.equal(params, null)
+      return {
+        ok: true,
+        result: {
+          snapshots: [
+            {
+              worktree: 'folder:1',
+              tabs: [
+                { type: 'agent-session', id: 'tab-1', sessionId: 'chat-1', agent: 'claude', chatStatus: { state: 'working', updatedAt: 1 } }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+  const locator = new ChatSessionLocator()
+  const first = await locator.list(caller)
+  assert.equal(first[0].id, 'chat-1')
+  assert.deepEqual(calls, ['agent.list', 'session.tabs.listAll'])
+  // The chosen strategy is cached: the missing method is not probed every poll.
+  await locator.list(caller)
+  assert.deepEqual(calls, ['agent.list', 'session.tabs.listAll', 'session.tabs.listAll'])
+  // After a reset (runtime reconnect / Orca upgrade) discovery starts over.
+  locator.reset()
+  await locator.list(caller)
+  assert.deepEqual(calls.slice(-2), ['agent.list', 'session.tabs.listAll'])
+})
+
+test('clamps status bar text and tooltip to the host schema limits', () => {
+  const longTooltip = 'x'.repeat(300)
+  assert.equal(clampStatusBarTooltip(longTooltip).length, 256)
+  assert.equal(clampStatusBarTooltip(longTooltip).endsWith('…'), true)
+  assert.equal(clampStatusBarTooltip('short'), 'short')
+  assert.equal(clampStatusBarText('y'.repeat(70)).length, 64)
+  // A surrogate pair at the cut boundary is dropped whole, not split.
+  const emoji = `${'a'.repeat(254)}😀b`
+  const clamped = clampStatusBarTooltip(emoji)
+  assert.equal(clamped.length, 255)
+  assert.equal(clamped.endsWith('a…'), true)
+})
+
 test('speaks Orca runtime RPC over a local socket with string ids', async () => {
   const runtime = await startFakeRuntime((request) => {
     if (request.method === 'status.get') return { pong: request.params }
@@ -559,6 +726,88 @@ test('worker activates against ORCA_USER_DATA_PATH and publishes status', async 
     const historyRequest = runtime.requests.find((request) => request.method === 'agentSession.history')
     assert.deepEqual(historyRequest?.params, { sessionId: 'chat-live', direction: 'tail', limit: 80 })
     deactivate()
+  } finally {
+    deactivate()
+    if (previous === undefined) delete process.env.ORCA_USER_DATA_PATH
+    else process.env.ORCA_USER_DATA_PATH = previous
+    await runtime.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('worker falls back to session.tabs.listAll on Orca 1.4.248–1.4.261 and clamps long tooltips', async () => {
+  const longModel = `provider/${'m'.repeat(300)}`
+  const historyPage = page([
+    turnItem(1, 'turn-legacy-host', 1000, 1200, 2200, {
+      contextUsage: { used: { kind: 'report', model: longModel } }
+    }),
+    outputItem(2, 1200, message('assistant', 'answer from an older Orca'), 'turn-item-turn-legacy-host')
+  ])
+  const runtime = await startFakeRuntime((request) => {
+    if (request.method === 'agent.list') {
+      return new FakeRpcError('method_not_found', 'Unknown method: agent.list')
+    }
+    if (request.method === 'session.tabs.listAll') {
+      return {
+        snapshots: [
+          { worktree: 'folder:1', tabs: [{ type: 'terminal', id: 'tab-term' }] },
+          {
+            worktree: 'folder:2',
+            tabs: [
+              { type: 'agent-session', id: 'tab-old', sessionId: 'chat-old', agent: 'claude', chatStatus: { state: 'done', updatedAt: 10 } },
+              { type: 'agent-session', id: 'tab-new', sessionId: 'chat-older-orca', agent: 'claude', chatStatus: { state: 'working', updatedAt: 20 } }
+            ]
+          }
+        ]
+      }
+    }
+    if (request.method === 'agentSession.history') return { page: historyPage }
+    return undefined
+  })
+  const dir = await mkdtemp(join(tmpdir(), 'ttft-tps-legacy-'))
+  const previous = process.env.ORCA_USER_DATA_PATH
+  const updates: Record<string, unknown>[] = []
+  const logs: string[] = []
+  const fakeOrca = {
+    events: { on: () => {} },
+    host: {
+      call: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'statusBar.update') {
+          updates.push(params)
+          return {}
+        }
+        throw new Error(`unexpected host method ${method}`)
+      }
+    },
+    log: (message: string) => {
+      logs.push(message)
+    }
+  } as unknown as OrcaWorkerApi
+  try {
+    await writeFile(
+      join(dir, 'orca-runtime.json'),
+      JSON.stringify({
+        authToken: 'legacy-token',
+        transports: [{ kind: 'unix', endpoint: runtime.endpoint }]
+      })
+    )
+    process.env.ORCA_USER_DATA_PATH = dir
+    activate(fakeOrca)
+    await waitFor(() => updates.length > 0)
+    const first = updates[0]
+    assert.equal(first.id, 'ttft-tps')
+    assert.match(String(first.text), /^TTFT 200ms · ≈/)
+    // statusBar.update rejects tooltips over 256 characters.
+    assert.equal(String(first.tooltip).length, 256)
+    assert.equal(String(first.tooltip).endsWith('…'), true)
+    assert.equal(runtime.requests[0].method, 'agent.list')
+    assert.equal(runtime.requests[1].method, 'session.tabs.listAll')
+    assert.equal(runtime.requests[1].params, null)
+    // The unsupported method is not probed on every poll.
+    assert.equal(runtime.requests.filter((request) => request.method === 'agent.list').length, 1)
+    const historyRequest = runtime.requests.find((request) => request.method === 'agentSession.history')
+    assert.deepEqual(historyRequest?.params, { sessionId: 'chat-older-orca', direction: 'tail', limit: 80 })
+    assert.equal(logs.some((line) => line.includes('chat-older-orca')), true)
   } finally {
     deactivate()
     if (previous === undefined) delete process.env.ORCA_USER_DATA_PATH

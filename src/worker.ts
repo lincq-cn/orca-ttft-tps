@@ -3,8 +3,18 @@ import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  ChatSessionLocator,
+  clampStatusBarText,
+  clampStatusBarTooltip,
+  parseAgentList
+} from './compat'
+import type { AgentRow, RuntimeResponse } from './compat'
 import { MetricsStore, formatStatus } from './metrics'
 import type { RequestMetrics } from './metrics'
+
+export { parseAgentList, parseSessionTabs } from './compat'
+export type { AgentRow, RuntimeResponse } from './compat'
 
 const STATUS_ID = 'ttft-tps'
 const POLL_MS = 1000
@@ -22,24 +32,6 @@ export type RuntimeMetadata = {
   authToken: string
   transports?: RuntimeTransport[]
   transport?: RuntimeTransport
-}
-
-export type RuntimeResponse = {
-  id?: unknown
-  ok?: boolean
-  result?: unknown
-  error?: { code?: string; message?: string }
-}
-
-export type AgentRow = {
-  id: string
-  kind: string | null
-  agent: string | null
-  state: string | null
-  worktreeId: string | null
-  title: string | null
-  updatedAt: number | null
-  paneKey: string | null
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -200,15 +192,18 @@ export function sendRuntimeRequest(
 
 export class RuntimeClient {
   private readonly candidates: () => string[]
+  private readonly onInvalidate: (() => void) | undefined
   private cached: { endpoint: string; authToken: string } | null = null
 
-  constructor(candidates?: () => string[]) {
+  constructor(candidates?: () => string[], onInvalidate?: () => void) {
     this.candidates =
       candidates ?? (() => runtimeMetadataCandidates(process.platform, process.env, homedir()))
+    this.onInvalidate = onInvalidate
   }
 
   invalidate(): void {
     this.cached = null
+    this.onInvalidate?.()
   }
 
   private async target(): Promise<{ endpoint: string; authToken: string }> {
@@ -245,32 +240,6 @@ export class RuntimeClient {
   }
 }
 
-export function parseAgentList(result: unknown): AgentRow[] {
-  const record = asRecord(result)
-  const raw = record && Array.isArray(record.agents) ? record.agents : []
-  const agents: AgentRow[] = []
-  for (const value of raw) {
-    const agent = asRecord(value)
-    if (!agent) continue
-    const id =
-      nonEmptyString(agent.id) ??
-      nonEmptyString(agent.sessionId) ??
-      nonEmptyString(agent.orcaSessionId)
-    if (!id) continue
-    agents.push({
-      id,
-      kind: nonEmptyString(agent.kind),
-      agent: nonEmptyString(agent.agent),
-      state: nonEmptyString(agent.state),
-      worktreeId: nonEmptyString(agent.worktreeId),
-      title: nonEmptyString(agent.title),
-      updatedAt: finiteNumber(agent.updatedAt),
-      paneKey: nonEmptyString(agent.paneKey)
-    })
-  }
-  return agents
-}
-
 /**
  * Picks the Orca chat session to report on: the working chat with the newest
  * activity, otherwise the chat with the newest activity. Terminal sessions are
@@ -305,6 +274,7 @@ export function pickChatSession(agents: readonly AgentRow[], current: string | n
 
 let timer: ReturnType<typeof setInterval> | undefined
 let client: RuntimeClient | null = null
+let locator = new ChatSessionLocator()
 let store = new MetricsStore()
 let currentSessionId: string | null = null
 let currentAgent: string | null = null
@@ -314,13 +284,16 @@ let polling = false
 
 async function publish(orca: OrcaWorkerApi, metrics: RequestMetrics | null): Promise<void> {
   const status = formatStatus(metrics, Date.now())
-  const signature = `${status.text}|${status.tooltip}|${status.tone}`
+  // Orca rejects text over 64 or tooltip over 256 characters with invalid_params.
+  const text = clampStatusBarText(status.text)
+  const tooltip = clampStatusBarTooltip(status.tooltip)
+  const signature = `${text}|${tooltip}|${status.tone}`
   if (signature === lastSignature) return
   try {
     await orca.host.call('statusBar.update', {
       id: STATUS_ID,
-      text: status.text,
-      tooltip: status.tooltip,
+      text,
+      tooltip,
       tone: status.tone,
       visible: true
     })
@@ -332,11 +305,7 @@ async function publish(orca: OrcaWorkerApi, metrics: RequestMetrics | null): Pro
 }
 
 async function pollOnce(orca: OrcaWorkerApi, runtime: RuntimeClient): Promise<void> {
-  const agentsResponse = await runtime.call('agent.list', {})
-  if (agentsResponse.ok !== true) {
-    throw new Error(agentsResponse.error?.message ?? 'Orca runtime agent.list failed')
-  }
-  const chosen = pickChatSession(parseAgentList(agentsResponse.result), currentSessionId)
+  const chosen = pickChatSession(await locator.list(runtime), currentSessionId)
   if (!chosen) {
     currentSessionId = null
     currentAgent = null
@@ -393,7 +362,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`ttft-tps: ${message}`)
     }
   }
-  client = new RuntimeClient()
+  locator = new ChatSessionLocator()
+  client = new RuntimeClient(undefined, () => locator.reset())
   store = new MetricsStore()
   currentSessionId = null
   currentAgent = null
@@ -418,6 +388,7 @@ export function deactivate(): void {
     timer = undefined
   }
   client = null
+  locator = new ChatSessionLocator()
   store.clear()
   currentSessionId = null
   currentAgent = null
